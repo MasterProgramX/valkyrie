@@ -52,7 +52,9 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = block;
+        // Pool [2] holds small 4 KiB-aligned textures (<= 128 KiB each): cap its
+        // block size at 16 MiB so small textures never trap 64 MiB of heap slack.
+        pool.BlockSize = (i == 2 && block > (16ULL << 20)) ? (16ULL << 20) : block;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -113,10 +115,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = grow
+            ? D3D12MA::ALLOCATION_FLAG_NONE
+            : (D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }

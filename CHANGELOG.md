@@ -2,6 +2,21 @@
 
 All notable changes to **Valkyrie / CNF Build** are documented in this file.
 
+## [GPU Core Optimization Pass — VRAM, Wave Occupancy & Barriers]
+
+### VRAM & Shared-RAM Spillover Reduction (`LARP_VRAM_OPT`)
+- **3-tier buffer heap segregation (`heaps.rs`):** Added `HeapClass::Medium` (`32 MiB` for `512 KiB < len <= 4 MiB`) and tightened `HeapClass::Large` card heaps from `128 MiB` to `64 MiB` under `LARP_VRAM_OPT=1`, cutting trapped `heaps' free space` slack in half while preserving `#2537` and `#2378` fence safety.
+- **Tighter D3D12MA texture pools (`d3d12ma/shim.cpp` & `texheap.rs`):** Reduced default texture pool block size from `64 MiB` to `32 MiB` under `LARP_VRAM_OPT=1` (configurable via `LARP_TEXHEAP_BLOCK_MB` / `-TexHeapBlockMb`), capped the 4 KiB small-texture pool at `16 MiB` blocks, and enabled `D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` when over VRAM target to pack textures tightly into existing holes.
+- **Shared-RAM spillover detection & constrained reserve (`cardmem.rs`):** Tracked DXGI `shared_used` in `Figures` so `is_under_vram_pressure()` triggers early heap trimming and placeable-buffer steering when `shared_used >= 512 MiB` with local VRAM `>= 75%`; lowered constrained (`<= 8.5 GiB`) texture heap `reserve()` minimum from `256 MiB` to `128 MiB`.
+
+### Wave Occupancy & Register Pressure (`opt_ext.rs`)
+- **Zero-cost `FpExt(half)` inputs in `promote_native_fp16`:** External `f32` inputs originating from `FpExt(half -> f32)` no longer penalize component profitability and reuse their native `half` source directly (eliminating redundant `FpTrunc(FpExt(h))`), while keeping depth, world matrices, bilateral/halo filters, shadows, LDS, and `rayQuery` strictly FP32.
+- **Expanded `vgpr_opt_pass`:** Added bit-exact IEEE-754 `FpTrunc(FpExt(x)) -> x` folding, 2's-complement integer `Add`/`Sub` constant reassociation, and 1-cycle integer `Add`/`Sub` rematerialization across long live ranges (`>= 24` ops) to cut VGPR pressure on Ada/Ampere SMs.
+
+### GPU Bubble Reduction (`barriers.rs`) & Async Compute Audit (`queues.rs`)
+- **Tighter `dedup_globals` (`LARP_BARRIER_OPT`):** Drops hazard-free read-after-read global barriers, checks bitmask sync-scope subsumption (`SYNC_ALL` / stage supersets), and merges compatible sync scopes sharing identical access flags while strictly preserving `#2389` sync-scope rules.
+- **Async Compute (`LARP_ASYNC_COMPUTE=0|1`):** Verified dual-queue fence-synchronized compute dispatch in `queues.rs` (`-AsyncCompute` / `-NoAsyncCompute`); confirmed `COMPUTE_TYPE` must remain `D3D12_COMMAND_LIST_TYPE_DIRECT` because title compute lists perform graphics-only layout transitions (`RT`/`DSV`/`PS`), avoiding `0x887A0006` TDRs.
+
 ## [Final Core Upgrade & GitHub Release]
 
 ### Core Engine (`larp.exe` / `larp-gpu` / `larp-shader`)

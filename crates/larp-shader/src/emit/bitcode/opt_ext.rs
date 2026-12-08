@@ -2160,6 +2160,7 @@ impl Module {
             return false;
         };
         let f32_ty = super::Ty(f32_ty_idx);
+        let existing_half_ty = self.type_ids.get(&TypeDef::Half).copied().map(super::Ty);
 
         // 1. Strict backward blacklist (taint everything feeding protected sinks).
         let mut forbidden = vec![false; n_inst];
@@ -2458,7 +2459,21 @@ impl Module {
                             return;
                         }
                         if !matches!(v, V::Inst(w) if comp_set.contains(&w)) {
-                            ext_inputs.insert(v);
+                            // An external f32 input that is already `FpExt(half -> f32)` has
+                            // zero boundary conversion cost: step 5 reuses its `half` source directly.
+                            let free_from_half = existing_half_ty.is_some_and(|hty| {
+                                matches!(
+                                    v,
+                                    V::Inst(src_id)
+                                        if matches!(
+                                            self.insts[src_id as usize].op,
+                                            Op::Cast(Cast::FpExt, inner) if self.type_of(inner) == hty
+                                        )
+                                )
+                            });
+                            if !free_from_half {
+                                ext_inputs.insert(v);
+                            }
                         }
                     });
                     let escapes = term_used[u as usize]
@@ -2536,6 +2551,13 @@ impl Module {
                         return;
                     }
                     let orig = *v;
+                    if let V::Inst(src_id) = orig
+                        && let Op::Cast(Cast::FpExt, inner) = self.insts[src_id as usize].op
+                        && self.type_of(inner) == half_ty
+                    {
+                        *v = inner;
+                        return;
+                    }
                     let trunc_v = *trunc_cache.entry((cid, orig)).or_insert_with(|| {
                         let tid = self.insts.len() as u32;
                         self.insts.push(super::Inst {
@@ -3123,6 +3145,14 @@ impl Module {
                         rep[id] = Some(orig);
                     }
                 }
+                Op::Cast(Cast::FpTrunc, V::Inst(src)) => {
+                    // IEEE-754 exact identity: fptrunc(fpext(x: half -> float) -> half) == x.
+                    if let Op::Cast(Cast::FpExt, orig) = self.insts[src as usize].op
+                        && self.val_ty_ext(orig) == Some(ty)
+                    {
+                        rep[id] = Some(orig);
+                    }
+                }
                 Op::Bin(super::Bin::Sub, lhs, V::Inst(inner))
                     if self.float_value_bits(lhs) == Some(0x8000_0000) =>
                 {
@@ -3144,10 +3174,24 @@ impl Module {
                     let Some((inner_x, k1_signed, inner_op)) = self.as_inst_bin_const(lhs) else {
                         continue;
                     };
+                    let k1 = (k1_signed as u64) & full_mask;
+                    if matches!(bin_op, super::Bin::Add | super::Bin::Sub)
+                        && matches!(inner_op, super::Bin::Add | super::Bin::Sub)
+                    {
+                        let d1 = if inner_op == super::Bin::Add { k1 } else { 0u64.wrapping_sub(k1) };
+                        let d2 = if bin_op == super::Bin::Add { k2 } else { 0u64.wrapping_sub(k2) };
+                        let combined = d1.wrapping_add(d2) & full_mask;
+                        if combined == 0 {
+                            rep[id] = Some(inner_x);
+                        } else {
+                            let c = self.constant(ty, Const::Int(combined as i64));
+                            rewrites.push((id, Op::Bin(super::Bin::Add, inner_x, c)));
+                        }
+                        continue;
+                    }
                     if inner_op != bin_op {
                         continue;
                     }
-                    let k1 = (k1_signed as u64) & full_mask;
                     match bin_op {
                         super::Bin::And => {
                             let combined = k1 & k2;
@@ -3267,7 +3311,7 @@ impl Module {
 
     /// Returns the single `V::Inst` source operand if `op` is a 1-cycle pure
     /// integer/cast op safe to rematerialize right before a distant intra-block use.
-    fn cheap_remat_src(op: &Op) -> Option<u32> {
+    fn cheap_remat_src(op: &Op, is_int: bool) -> Option<u32> {
         match *op {
             Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt | Cast::SExt, V::Inst(src)) => Some(src),
             Op::Bin(
@@ -3283,6 +3327,8 @@ impl Module {
             Op::Bin(super::Bin::And | super::Bin::Or | super::Bin::Xor, V::Const(_), V::Inst(src)) => {
                 Some(src)
             }
+            Op::Bin(super::Bin::Add | super::Bin::Sub, V::Inst(src), V::Const(_)) if is_int => Some(src),
+            Op::Bin(super::Bin::Add, V::Const(_), V::Inst(src)) if is_int => Some(src),
             _ => None,
         }
     }
@@ -3349,7 +3395,8 @@ impl Module {
                 if used_outside_def[id as usize] {
                     continue;
                 }
-                let Some(src) = Self::cheap_remat_src(&self.insts[id as usize].op) else {
+                let is_int = self.int_bits_ext(self.insts[id as usize].ty).is_some();
+                let Some(src) = Self::cheap_remat_src(&self.insts[id as usize].op, is_int) else {
                     continue;
                 };
                 let Some(uses) = use_positions.get(&id) else {

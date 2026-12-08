@@ -349,16 +349,34 @@ pub(crate) struct Pending {
 // by the list's `Mutex<Pending>`.
 unsafe impl Send for Pending {}
 
-/// Deduplicates and safely subsumes equivalent global barriers within a
-/// single `Barrier` call (with zero GPU work between entries).
+/// Deduplicates, drops hazard-free read-after-read global barriers, and safely
+/// subsumes/merges equivalent global barriers within a single `Barrier` call
+/// (with zero GPU work between entries), preserving `#2389` sync-scope validity.
 pub(crate) fn dedup_globals(globals: &mut Vec<Global>) {
-    if globals.len() <= 1 {
+    if globals.is_empty() {
         return;
     }
+    let sync_covers = |sup: u32, sub: u32| -> bool {
+        sup == sub || sup == SYNC_ALL || (sup != SYNC_NONE && sub != SYNC_NONE && sub != SYNC_ALL && (sup & sub) == sub)
+    };
+    let merge_sync = |a: u32, b: u32| -> Option<u32> {
+        if a == SYNC_NONE || b == SYNC_NONE {
+            return None;
+        }
+        if a == SYNC_ALL || b == SYNC_ALL {
+            return Some(SYNC_ALL);
+        }
+        Some(a | b)
+    };
     let mut out: Vec<Global> = Vec::with_capacity(globals.len());
     for g in globals.drain(..) {
         if g.access[0] == ACCESS_NO_ACCESS || g.access[1] == ACCESS_NO_ACCESS {
             out.push(g);
+            continue;
+        }
+        // Pure global read-after-read barrier (no write, no layout change, no COMMON):
+        // orders nothing and only creates a GPU pipeline bubble.
+        if is_read_only_access(g.access[0]) && is_read_only_access(g.access[1]) {
             continue;
         }
         if g == FULL {
@@ -370,9 +388,10 @@ pub(crate) fn dedup_globals(globals: &mut Vec<Global>) {
             *e == g
                 || *e == FULL
                 || (e.access == [ACCESS_COMMON, ACCESS_COMMON]
-                    && (e.sync[0] == SYNC_ALL || e.sync[0] == g.sync[0])
-                    && (e.sync[1] == SYNC_ALL || e.sync[1] == g.sync[1]))
-                || (e.sync == g.sync
+                    && sync_covers(e.sync[0], g.sync[0])
+                    && sync_covers(e.sync[1], g.sync[1]))
+                || (sync_covers(e.sync[0], g.sync[0])
+                    && sync_covers(e.sync[1], g.sync[1])
                     && (e.access[0] == ACCESS_COMMON
                         || (g.access[0] != ACCESS_COMMON && e.access[0] & g.access[0] == g.access[0]))
                     && (e.access[1] == ACCESS_COMMON
@@ -385,25 +404,34 @@ pub(crate) fn dedup_globals(globals: &mut Vec<Global>) {
             out.retain(|e| {
                 e.access[0] == ACCESS_NO_ACCESS
                     || e.access[1] == ACCESS_NO_ACCESS
-                    || !((g.sync[0] == SYNC_ALL || g.sync[0] == e.sync[0])
-                        && (g.sync[1] == SYNC_ALL || g.sync[1] == e.sync[1]))
+                    || !(sync_covers(g.sync[0], e.sync[0]) && sync_covers(g.sync[1], e.sync[1]))
             });
             out.push(g);
             continue;
         }
         let mut merged = false;
         for e in &mut out {
-            if e.sync == g.sync
-                && e.access[0] != ACCESS_COMMON
-                && e.access[1] != ACCESS_COMMON
-                && g.access[0] != ACCESS_COMMON
-                && g.access[1] != ACCESS_COMMON
-                && (e.access[0] == g.access[0] || e.access[1] == g.access[1])
+            if e.access[0] == ACCESS_COMMON
+                || e.access[1] == ACCESS_COMMON
+                || g.access[0] == ACCESS_COMMON
+                || g.access[1] == ACCESS_COMMON
             {
+                continue;
+            }
+            if e.sync == g.sync && (e.access[0] == g.access[0] || e.access[1] == g.access[1]) {
                 let candidate = Global {
                     sync: e.sync,
                     access: [e.access[0] | g.access[0], e.access[1] | g.access[1]],
                 };
+                if candidate.global_takes() {
+                    *e = candidate;
+                    merged = true;
+                    break;
+                }
+            } else if e.access == g.access
+                && let (Some(s0), Some(s1)) = (merge_sync(e.sync[0], g.sync[0]), merge_sync(e.sync[1], g.sync[1]))
+            {
+                let candidate = Global { sync: [s0, s1], access: e.access };
                 if candidate.global_takes() {
                     *e = candidate;
                     merged = true;
@@ -1915,5 +1943,30 @@ mod tests {
         // NO_ACCESS -> NO_ACCESS skips twin_out when opt=true
         assert!(!should_copy_twin_out(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS], 0, true));
         assert!(should_copy_twin_out(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS], 0, false));
+    }
+
+    #[test]
+    fn dedup_globals_drops_read_after_read_and_merges_sync_scopes() {
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        let mut list = vec![
+            // Pure read-after-read -> dropped
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            },
+            // Two UAV -> SRV barriers with different after-syncs -> merged into one
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+        ];
+        dedup_globals(&mut list);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING]);
+        assert_eq!(list[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
     }
 }

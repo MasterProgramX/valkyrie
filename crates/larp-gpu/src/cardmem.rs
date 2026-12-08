@@ -106,11 +106,22 @@ pub(crate) fn vram_opt_enabled() -> bool {
 /// spare `Kind::Card` heaps and steers placeable buffers to system RAM.
 pub(crate) const VRAM_PRESSURE_PCT: u64 = 88;
 
+/// Non-local (shared RAM) spillover threshold (bytes) that also triggers VRAM
+/// pressure relief when local usage is already elevated (>= 75% of budget).
+const SHARED_SPILL_PRESSURE: u64 = 512 << 20;
+
 /// Returns `true` when local VRAM usage has reached or exceeded [`VRAM_PRESSURE_PCT`]
-/// of the active DXGI budget.
+/// of the active DXGI budget, or when significant spillover into shared system RAM
+/// is occurring while local VRAM is already >= 75% full.
 #[inline]
 pub(crate) fn is_under_vram_pressure(f: &Figures) -> bool {
-    f.budget > 0 && f.used.saturating_mul(100) >= f.budget.saturating_mul(VRAM_PRESSURE_PCT)
+    if f.budget == 0 {
+        return false;
+    }
+    if f.used.saturating_mul(100) >= f.budget.saturating_mul(VRAM_PRESSURE_PCT) {
+        return true;
+    }
+    f.shared_used >= SHARED_SPILL_PRESSURE && f.used.saturating_mul(100) >= f.budget.saturating_mul(75)
 }
 
 /// Non-blocking check against the most recently polled DXGI memory figures.
@@ -141,6 +152,8 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// Non-local (shared system RAM) memory in use by this process, as reported by DXGI.
+    pub(crate) shared_used: u64,
 }
 
 impl Figures {
@@ -153,9 +166,15 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between `reserve_least` (128 MiB on <= 8.5 GiB cards with
+    /// `LARP_VRAM_OPT=1`, else 256 MiB) and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        let least = if vram_opt_enabled() && self.budget <= (8704 << 20) {
+            RESERVE_LEAST_CONSTRAINED
+        } else {
+            RESERVE_LEAST
+        };
+        (self.budget / 16).clamp(least, RESERVE_MOST)
     }
 }
 
@@ -163,6 +182,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST_CONSTRAINED: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -189,10 +209,11 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _shared_budget, shared_used]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        shared_used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -429,7 +450,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -462,13 +483,17 @@ mod tests {
     #[test]
     fn vram_pressure_threshold_triggers_at_88_percent() {
         let budget = 8000u64 << 20;
-        let below = Figures { budget, system: budget, used: budget * 87 / 100 };
-        let at = Figures { budget, system: budget, used: budget * 88 / 100 };
-        let above = Figures { budget, system: budget, used: budget * 95 / 100 };
+        let below = Figures { budget, system: budget, used: budget * 87 / 100, shared_used: 0 };
+        let at = Figures { budget, system: budget, used: budget * 88 / 100, shared_used: 0 };
+        let above = Figures { budget, system: budget, used: budget * 95 / 100, shared_used: 0 };
+        let shared_spill = Figures { budget, system: budget, used: budget * 80 / 100, shared_used: 600 << 20 };
+        let low_local_shared = Figures { budget, system: budget, used: budget * 60 / 100, shared_used: 600 << 20 };
         assert!(!is_under_vram_pressure(&below));
         assert!(is_under_vram_pressure(&at));
         assert!(is_under_vram_pressure(&above));
-        let zero = Figures { budget: 0, system: 0, used: 1024 };
+        assert!(is_under_vram_pressure(&shared_spill));
+        assert!(!is_under_vram_pressure(&low_local_shared));
+        let zero = Figures { budget: 0, system: 0, used: 1024, shared_used: 0 };
         assert!(!is_under_vram_pressure(&zero));
     }
 }

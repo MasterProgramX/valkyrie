@@ -26,6 +26,7 @@ param(
     [AllowEmptyString()][ValidateSet('', 'full', '1 level down', '2 levels down', '0', '1', '2')][string]$TexDetail = '',
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 50 -and $_ -le 95) })][int]$VramTrimPct = 0,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 16 -and $_ -le 1024) })][int]$TexStageMb = 0,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 16 -and $_ -le 64) })][int]$TexHeapBlockMb = 0,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 1 -and $_ -le 8) })][int]$SubrenderThreads = 0,
     [AllowEmptyString()][ValidateSet('', 'default', 'balanced', 'light', 'minimal')][string]$RtProfile = '',
     [ValidateSet('full', 'balanced', 'fast')][string]$RtQuality = 'full',
@@ -324,6 +325,7 @@ foreach ($name in @(
     'LARP_TEXTURE_DETAIL',
     'LARP_WATCH_REGION_CACHE',
     'LARP_VRAM_TRIM_PCT',
+    'LARP_TEXHEAP_BLOCK_MB',
     'LARP_TEX_STAGE_MB',
     'LARP_SUBRENDER_THREADS',
     'LARP_SUBRENDER_WORKERS',
@@ -424,6 +426,9 @@ if ($effVramTrimPct -gt 0) {
 }
 if ($TexStageMb -gt 0) {
     $env:LARP_TEX_STAGE_MB = [string]$TexStageMb
+}
+if ($TexHeapBlockMb -gt 0) {
+    $env:LARP_TEXHEAP_BLOCK_MB = [string]$TexHeapBlockMb
 }
 if ($SubrenderThreads -gt 0) {
     $env:LARP_SUBRENDER_THREADS = [string]$SubrenderThreads

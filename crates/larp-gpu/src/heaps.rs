@@ -59,11 +59,14 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
-/// Smaller slab heap size for small allocations (`<= SMALL_ALLOC_MAX`) when
-/// `LARP_VRAM_OPT=1` is active, preventing tiny persistent buffers from pinning
-/// 128 MiB heaps open and trapping hundreds of MB of free VRAM.
+/// Smaller slab heap sizes when `LARP_VRAM_OPT=1` is active, preventing
+/// persistent buffers from pinning 128 MiB heaps open and trapping hundreds
+/// of MB of free VRAM in `heaps' free space`.
 const SMALL_HEAP: u64 = 16 << 20;
 const SMALL_ALLOC_MAX: u64 = 512 << 10;
+const MEDIUM_HEAP: u64 = 32 << 20;
+const MEDIUM_ALLOC_MAX: u64 = 4 << 20;
+const LARGE_HEAP_OPT: u64 = 64 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -72,15 +75,20 @@ const STEP: u64 = 64 << 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeapClass {
     Small,
+    Medium,
     Large,
 }
 
 #[inline]
 fn heap_class_for(len: u64, vram_opt: bool) -> (HeapClass, u64) {
-    if vram_opt && len <= SMALL_ALLOC_MAX {
-        (HeapClass::Small, SMALL_HEAP)
-    } else {
+    if !vram_opt {
         (HeapClass::Large, HEAP)
+    } else if len <= SMALL_ALLOC_MAX {
+        (HeapClass::Small, SMALL_HEAP)
+    } else if len <= MEDIUM_ALLOC_MAX {
+        (HeapClass::Medium, MEDIUM_HEAP)
+    } else {
+        (HeapClass::Large, LARGE_HEAP_OPT)
     }
 }
 
@@ -720,7 +728,15 @@ mod tests {
             }
         }
         assert_eq!(live_large_heaps, 0);
-        assert_eq!(freed_large_bytes, 2 * HEAP); // 256 MiB reclaimed immediately!
+        assert_eq!(freed_large_bytes, 4 * LARGE_HEAP_OPT); // 256 MiB reclaimed immediately!
         assert_eq!(live_small_heaps, 1); // all 8 small allocs packed into a single 16 MiB slab!
+    }
+
+    #[test]
+    fn three_tier_size_classes_reduce_heap_slack() {
+        assert_eq!(heap_class_for(256 << 10, true), (HeapClass::Small, SMALL_HEAP));
+        assert_eq!(heap_class_for(2 << 20, true), (HeapClass::Medium, MEDIUM_HEAP));
+        assert_eq!(heap_class_for(16 << 20, true), (HeapClass::Large, LARGE_HEAP_OPT));
+        assert_eq!(heap_class_for(2 << 20, false), (HeapClass::Large, HEAP));
     }
 }
