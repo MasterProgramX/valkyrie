@@ -239,6 +239,9 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if let Some(said) = crate::slfg::status() {
+        return said;
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -561,7 +564,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1686,4 +1689,175 @@ pub(crate) fn report(frames: f64) {
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+/// How many generated frames per rendered frame were requested (`0` = off).
+pub(crate) fn asked_count() -> u32 {
+    asked()
+}
+
+/// A frame's inputs for Streamline's frame generation: the copies of its
+/// depth and motion vectors and what its constants are made of.
+pub(crate) struct ForStreamline {
+    pub depth: ID3D12Resource,
+    pub vectors: ID3D12Resource,
+    pub render: [u32; 2],
+    pub vectors_size: [u32; 2],
+    projection: StreamlineProjection,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    reset: bool,
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    /// Held until a later present (the copies the tags name).
+    pub keep: Box<dyn std::any::Any + Send>,
+}
+
+struct StreamlineProjection {
+    to_clip: [[f32; 4]; 4],
+    from_clip: [[f32; 4]; 4],
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+impl StreamlineProjection {
+    fn new(planes: [f32; 2], fov: f32, render: [u32; 2], depth_inverted: bool) -> Option<Self> {
+        const FAR_LIMIT: f32 = 1e30;
+        let near = planes[0].min(planes[1]);
+        let far = planes[0].max(planes[1]);
+        if planes.iter().any(|plane| plane.is_nan())
+            || !(0.0 < near && near < far.min(FAR_LIMIT) && 0.01 < fov && fov < 3.1)
+            || render.contains(&0)
+        {
+            return None;
+        }
+        let aspect = f64::from(render[0]) / f64::from(render[1]);
+        let y = 1.0 / (f64::from(fov) * 0.5).tan();
+        let x = y / aspect;
+        let (n, f) = (f64::from(near), f64::from(far));
+        let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+            (false, false) => (f / (f - n), -n * f / (f - n)),
+            (false, true) => (-n / (f - n), n * f / (f - n)),
+            (true, false) => (1.0, -n),
+            (true, true) => (0.0, n),
+        };
+        let to_clip = single(&[[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]);
+        let from_clip = single(&[[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]);
+        if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { to_clip, from_clip, near, far: far.min(FAR_LIMIT), fov, aspect: aspect as f32 })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_maps_depth_and_inverts_clip_space() {
+    let near = 0.2;
+    for far in [900.0, f32::INFINITY, f32::MAX] {
+        for inverted in [false, true] {
+            let planes = if inverted { [far, near] } else { [near, far] };
+            let projection = StreamlineProjection::new(planes, 1.0, [2560, 1080], inverted).unwrap();
+            let m = projection.to_clip;
+            let depth = |z: f32| m[2][2] + m[3][2] / z;
+            let near_depth = if inverted { 1.0 } else { 0.0 };
+            assert!((depth(near) - near_depth).abs() < 1e-6);
+            assert!((depth(far) - (1.0 - near_depth)).abs() < 1e-6);
+            assert!((m[1][1] / m[0][0] - 2560.0 / 1080.0).abs() < 1e-6);
+            assert!(projection.far.is_finite());
+
+            let to_double = |m: [[f32; 4]; 4]| m.map(|row| row.map(f64::from));
+            let round_trip = mul(&to_double(m), &to_double(projection.from_clip));
+            for (i, row) in round_trip.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    assert!((value - f64::from(i == j)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_rejects_invalid_inputs() {
+    for planes in [[f32::NAN, 20.0], [1.0, f32::NAN], [1.0, 1.0], [0.0, 20.0], [f32::INFINITY; 2]] {
+        assert!(StreamlineProjection::new(planes, 1.0, [1280, 720], true).is_none());
+    }
+    assert!(StreamlineProjection::new([1.0, 20.0], f32::INFINITY, [1280, 720], true).is_none());
+    assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
+}
+
+/// The inputs of the frame last submitted, taken (each frame's once), for
+/// Streamline's frame generation. Consume the frame even with generation off.
+pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+    let inputs = held(&SUBMITTED).take()?;
+    if !enabled {
+        return None;
+    }
+    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return None;
+        }
+    }
+    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+        return None;
+    }
+    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
+        NO_CAMERA.fetch_add(1, Relaxed);
+        return None;
+    };
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    Some(ForStreamline {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        projection,
+        jitter: inputs.jitter,
+        vectors_scale: inputs.vectors_scale,
+        reset: inputs.reset,
+        depth_inverted: inputs.depth_inverted,
+        vectors_jittered: inputs.vectors_jittered,
+        keep: Box::new(inputs.copies.clone()),
+    })
+}
+
+impl ForStreamline {
+    /// Leave camera motion to the title's vectors. Using the title's
+    /// clip-to-clip transforms here produced ghosting on object edges.
+    pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
+        use crate::slfg::abi;
+        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        abi::Constants {
+            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+            camera_view_to_clip: self.projection.to_clip,
+            clip_to_camera_view: self.projection.from_clip,
+            clip_to_lens_clip: identity,
+            clip_to_prev_clip: identity,
+            prev_clip_to_clip: identity,
+            jitter_offset: self.jitter,
+            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+            camera_pinhole_offset: [0.0, 0.0],
+            camera_pos: [0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0],
+            camera_right: [1.0, 0.0, 0.0],
+            camera_fwd: [0.0, 0.0, 1.0],
+            camera_near: self.projection.near,
+            camera_far: self.projection.far,
+            camera_fov: self.projection.fov,
+            camera_aspect_ratio: self.projection.aspect,
+            motion_vectors_invalid_value: 0.0,
+            depth_inverted: abi::boolean(self.depth_inverted),
+            camera_motion_included: abi::TRUE,
+            motion_vectors_3d: abi::FALSE,
+            reset: abi::boolean(self.reset || reset_history),
+            orthographic_projection: abi::FALSE,
+            motion_vectors_dilated: abi::FALSE,
+            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
+            min_relative_linear_depth_object_separation: 40.0,
+        }
+    }
 }

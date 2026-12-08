@@ -24,6 +24,7 @@ param(
     [ValidateSet('native', 'dlaa', 'quality', 'balanced', 'performance', 'off')][string]$UpscaleMode = 'native',
     [ValidateSet('quality', 'balanced', 'performance', 'dlaa', 'off')][string]$Dlss = 'off',
     [ValidateSet('2x', 'off')][string]$Fg = 'off',
+    [ValidateSet('auto', 'streamline', 'ngx')][string]$FgBackend = 'auto',
     [ValidateSet('on', 'boost', 'off')][string]$Reflex = 'on',
     [ValidateRange(0, 65536)][int]$CardBudget = 0,
     [ValidateRange(0, 65536)][int]$StreamBudget = 0,
@@ -47,6 +48,7 @@ param(
     [switch]$NoNativeFp16,
     [switch]$NoVgprOpt,
     [switch]$NoLowLatency,
+    [switch]$NoReflexSleep,
     [switch]$NoCopyQueueOpt,
     [switch]$NoVramOpt,
     [switch]$AsyncCompute,
@@ -74,7 +76,7 @@ $profileTable = @{
     native      = @{ ShaderQuality = 'default'; FastMath = $false; Fp16 = $false; NativeFp16 = $false; QuadOp = $true; RtQuality = 'full';     Upscale = 'native';   Fg = 'off'; Reflex = 'on'    }
     ultra       = @{ ShaderQuality = 'default'; FastMath = $false; Fp16 = $false; NativeFp16 = $false; QuadOp = $true; RtQuality = 'full';     Upscale = 'dlaa';     Fg = 'off'; Reflex = 'on'    }
     balanced    = @{ ShaderQuality = 'fast';    FastMath = $true;  Fp16 = $false; NativeFp16 = $false; QuadOp = $true; RtQuality = 'balanced'; Upscale = 'quality';  Fg = '2x';  Reflex = 'boost' }
-    performance = @{ ShaderQuality = 'fast';    FastMath = $true;  Fp16 = $true;  NativeFp16 = $true;  QuadOp = $true; RtQuality = 'fast';     Upscale = 'balanced'; Fg = '2x';  Reflex = 'boost' }
+    performance = @{ ShaderQuality = 'fast';    FastMath = $true;  Fp16 = $false; NativeFp16 = $false; QuadOp = $true; RtQuality = 'fast';     Upscale = 'balanced'; Fg = '2x';  Reflex = 'boost' }
 }
 $pDef = $profileTable[$Profile]
 
@@ -237,10 +239,43 @@ if (-not $PSBoundParameters.ContainsKey('VramTrimPct') -and $VramTrimPct -eq 0 -
     }
 }
 
-# 3) Ampere (RTX 30 series) protection for aggressive -RtQuality (prevents 0x887A0006 TDR).
+# 3) Ampere/Turing (RTX 20/30 series) protection:
+#    - Prevent 0x887A0006 TDR from default RtQuality='fast' on RTX 30 series.
+#    - Keep Reflex active on RTX 20/30, but disable unsupported DLSS Frame Generation (Ada/Blackwell only).
 if ($isNvidia -and ($gpuName -match 'RTX\s*30\d0') -and -not $PSBoundParameters.ContainsKey('RtQuality') -and $effRtQuality -eq 'fast') {
     Write-Warning ("Ampere GPU detected ({0}): overriding default RtQuality='fast' -> 'full' to avoid 0x887A0006 TDR on RTX 30 series. Pass -RtQuality fast explicitly to force it." -f $gpuName)
     $effRtQuality = 'full'
+}
+if ($isNvidia -and ($gpuName -match 'RTX\s*(20|30)\d0') -and $effFg -ne 'off') {
+    Write-Warning ("Turing/Ampere GPU detected ({0}): DLSS Frame Generation requires RTX 40/50 (Ada/Blackwell). Disabling FG while keeping NVIDIA Reflex ('{1}') active." -f $gpuName, $effReflex)
+    $effFg = 'off'
+}
+
+# 4) Streamline DLL pre-flight check (warn + automatic fallback to NGX; never blocks launch).
+$slRequired = @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll')
+$slCandidates = @(
+    (Join-Path $runtimeDir 'streamline'),
+    $ngxDir,
+    $runtimeDir
+)
+$slFoundDir = ''
+foreach ($candDir in $slCandidates) {
+    if (Test-Path -LiteralPath $candDir -PathType Container) {
+        $allPresent = $true
+        foreach ($dll in $slRequired) {
+            if (-not (Test-Path -LiteralPath (Join-Path $candDir $dll) -PathType Leaf)) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) {
+            $slFoundDir = $candDir
+            break
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($slFoundDir) -and $FgBackend -eq 'streamline') {
+    Write-Warning ("-FgBackend streamline requested, but Streamline DLLs ({0}) were not found under '{1}\streamline' or '{2}'. larp will fall back automatically to NGX." -f ($slRequired -join ', '), $runtimeDir, $ngxDir)
 }
 
 # Resolve cache directory (default: LARP_CACHE_DIR env var, sibling 'Cache', or ancestor Cache\pipelines).
@@ -289,7 +324,7 @@ if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
     }
 }
 if ([string]::IsNullOrWhiteSpace($gameTarget)) {
-    throw 'Game path not specified. Edit GAME_DIR in INICIAR-VALKYRIE.bat, set LARP_GAME_DIR, or pass -GameDir "C:\Path\To\Game".'
+    throw 'Game path not specified. Edit GAME_DIR in LAUNCH-VALKYRIE.bat, set LARP_GAME_DIR, or pass -GameDir "C:\Path\To\Game".'
 }
 
 $gameExe = $gameTarget
@@ -324,7 +359,10 @@ foreach ($name in @(
     'LARP_UPSCALER_SCALE',
     'LARP_FRAME_GENERATION',
     'LARP_FRAME_GENERATOR',
+    'LARP_FG_BACKEND',
+    'LARP_STREAMLINE_DIR',
     'LARP_REFLEX',
+    'LARP_REFLEX_SLEEP',
     'LARP_CORES',
     'LARP_TEXTURE_DETAIL',
     'LARP_WATCH_REGION_CACHE',
@@ -375,7 +413,12 @@ if ($effShaderQuality -eq 'fast') {
     $env:LARP_SHADER_REPLACE_FAST  = $shaderFastDir
 }
 $env:LARP_RESOLUTION               = $Resolution
+$env:LARP_FG_BACKEND               = $FgBackend
+if (-not [string]::IsNullOrWhiteSpace($slFoundDir)) {
+    $env:LARP_STREAMLINE_DIR       = $slFoundDir
+}
 $env:LARP_REFLEX                   = $effReflex
+$env:LARP_REFLEX_SLEEP             = if ($NoReflexSleep) { '0' } else { '1' }
 $env:LARP_LOW_LATENCY              = if ($NoLowLatency) { '0' } else { '1' }
 $env:LARP_COPY_QUEUE_OPT           = if ($NoCopyQueueOpt) { '0' } else { '1' }
 $env:LARP_CORES                    = 'fast'
@@ -483,7 +526,7 @@ $optMaskLabel = if (-not [string]::IsNullOrWhiteSpace($ShaderOptMask)) { $Shader
 $gpuLabel     = if (-not [string]::IsNullOrWhiteSpace($gpuName)) { "$gpuName (${gpuVramMb} MiB)" } else { 'unknown' }
 
 Write-Host "[CNF Build] Exe: $gameExe | GPU: $gpuLabel" -ForegroundColor Cyan
-Write-Host "[CNF Build] Runner=$exeName, Profile=$Profile, ConsoleProfile=$effDeviceType, TitleMemMb=$TitleMemMb, TexPoolMb=$TexPoolMb, EngineTuning=$EngineTuning, Res=$Resolution, Upscale=$effUpscale, FG=$($env:LARP_FRAME_GENERATION), Reflex=$($env:LARP_REFLEX), LowLatency=$($env:LARP_LOW_LATENCY), CardBudget=$budgetLabel, WatchCache=$($env:LARP_WATCH_REGION_CACHE)" -ForegroundColor Cyan
+Write-Host "[CNF Build] Runner=$exeName, Profile=$Profile, ConsoleProfile=$effDeviceType, TitleMemMb=$TitleMemMb, TexPoolMb=$TexPoolMb, EngineTuning=$EngineTuning, Res=$Resolution, Upscale=$effUpscale, FG=$($env:LARP_FRAME_GENERATION) (Backend=$($env:LARP_FG_BACKEND)), Reflex=$($env:LARP_REFLEX), LowLatency=$($env:LARP_LOW_LATENCY), CardBudget=$budgetLabel, WatchCache=$($env:LARP_WATCH_REGION_CACHE)" -ForegroundColor Cyan
 Write-Host "[CNF Build] Tuning: VramTrim=$trimLabel, VramOpt=$($env:LARP_VRAM_OPT), CopyQueueOpt=$($env:LARP_COPY_QUEUE_OPT), AsyncCompute=$($env:LARP_ASYNC_COMPUTE), TexStage=$stageLabel, Subrender=$subLabel, RtQuality=$effRtQuality (RtProfile=$rtLabel), ShaderQuality=$effShaderQuality, ShaderOptExt=$($env:LARP_SHADER_OPT_EXT) (mask=$optMaskLabel, QuadOp=$($env:LARP_SHADER_QUAD_OP), FastMath=$($env:LARP_SHADER_FAST_MATH), FP16=$($env:LARP_SHADER_FP16), NativeFP16=$($env:LARP_SHADER_NATIVE_FP16), VgprOpt=$($env:LARP_SHADER_VGPR_OPT)), OptBarriers=$($env:LARP_OPT_BARRIERS), PsoPreload=$($env:LARP_PSO_PRELOAD_GRAPHICS) (Precompile=$($env:LARP_PRECOMPILE_MODE)), BlasCompact=$($env:LARP_BLAS_COMPACT), ShadowPool=$($env:LARP_SHADOW_POOL), HeapFeedCoalesce=$($env:LARP_HEAPFEED_COALESCE), PsoCache=$($env:LARP_PSO_CONTENT_CACHE), Stripes=$($env:LARP_DESCRIPTOR_STRIPES), SkipUntouched=$($env:LARP_OPT_SKIP_UNTOUCHED_LISTS), GpuTop=$($GpuTop.IsPresent)" -ForegroundColor DarkGray
 if ($useDiag) {
     Write-Warning 'Diagnostic runner (larp-diag.exe / -GpuTop) adds heavy CPU recording & timestamp query overhead; omit -GpuTop/-Diag for real FPS and smooth gameplay.'

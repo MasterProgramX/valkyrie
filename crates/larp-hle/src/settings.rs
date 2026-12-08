@@ -902,7 +902,7 @@ fn engine_tuning_fields(mode: &str) -> Option<(&'static str, &'static [(&'static
         ("rt_lod_light_shadows", 0.0),
         ("rt_dynamic_shadows", 0.0),
         ("ssro_sample_count", 1.0),
-        ("max_tex_upgrades_per_frame", 5.0),
+        ("max_tex_upgrades_per_frame", 12.0),
     ];
     const PERFORMANCE: &[(&str, f64)] = &[
         ("small_cull_threshold", 2.0),
@@ -949,7 +949,7 @@ fn engine_tuning_fields(mode: &str) -> Option<(&'static str, &'static [(&'static
         ("rt_lod_light_shadows", 0.0),
         ("rt_dynamic_shadows", 0.0),
         ("ssro_sample_count", 1.0),
-        ("max_tex_upgrades_per_frame", 5.0),
+        ("max_tex_upgrades_per_frame", 12.0),
     ];
     match mode.trim().to_ascii_lowercase().as_str() {
         "balanced" => Some(("balanced", BALANCED)),

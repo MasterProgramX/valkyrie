@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Prepares and runs Microsoft PIX 2612.02 GPU frame captures for CNF Build (larp.exe)
-    with full profile alignment to play-larp.ps1, saving captures to E:\GTA VI\Cache\pix-captures\.
+    with full profile alignment to play-larp.ps1, saving captures to `Cache\pix-captures\`.
 .EXAMPLE
     .\scripts\capture-pix-larp.ps1 -Profile performance -HotkeyCapture -DryRun
     .\scripts\capture-pix-larp.ps1 -Profile performance -HotkeyCapture
@@ -10,15 +10,15 @@
     .\scripts\capture-pix-larp.ps1 -AnalyzeLatest
 #>
 param(
-    [string]$GameExe = 'E:\GTA VI\Juego\game_scarlett_master.exe',
+    [string]$GameExe = $(if ($env:LARP_GAME_DIR) { Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
     [ValidateSet('native', 'ultra', 'balanced', 'performance')][string]$Profile = 'balanced',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [ValidateSet('3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720')][string]$Resolution = '1920x1080',
     [ValidateSet('auto', 'quality', 'balanced', 'performance', 'dlaa', 'off')][string]$Dlss = 'auto',
     [ValidateSet('auto', '2x', 'off')][string]$Fg = 'auto',
     [ValidateSet('auto', 'on', 'boost', 'off')][string]$Reflex = 'auto',
-    [string]$CapturesDir = 'E:\GTA VI\Cache\pix-captures',
-    [string]$DebugShadersDir = 'E:\GTA VI\Motores\CNF Build\target\shader-debug',
+    [string]$CapturesDir = $(if ($env:LARP_CACHE_DIR) { Join-Path $env:LARP_CACHE_DIR 'pix-captures' } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'Cache\pix-captures' }),
+    [string]$DebugShadersDir = $(Join-Path (Split-Path -Parent $PSScriptRoot) 'target\shader-debug'),
     [ValidateRange(0, 3600)][int]$AfterSeconds = 0,
     [ValidateRange(1, 30)][int]$Frames = 1,
     [switch]$NoFastShaderMath,

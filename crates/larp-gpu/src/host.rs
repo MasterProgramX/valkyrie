@@ -1469,6 +1469,9 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        if crate::slfg::backend_streamline() {
+            crate::slfg::init();
+        }
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -1496,10 +1499,13 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+            Some(q) => q,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -12016,6 +12022,10 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+fn swap_chain_buffers() -> u32 {
+    if crate::slfg::live() || crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12224,7 +12234,7 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     } else {
         0
     };
-    if low_latency_enabled() {
+    if low_latency_enabled() && !crate::slfg::ready() && !crate::slfg::live() {
         flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
     }
     DXGI_SWAP_CHAIN_FLAG(flags)
@@ -12816,7 +12826,14 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let (mut width, mut height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // Cap the swap chain to `LARP_RESOLUTION` when explicitly requested so a
+        // 4K UI overlay plane does not force a 4K swap chain (and 4x Streamline
+        // DLSS-G optical flow / backbuffer VRAM cost) on a 1080p/1440p run.
+        if let Some((cap_w, cap_h)) = crate::dxgi::requested_resolution() {
+            width = width.min(cap_w);
+            height = height.min(cap_h);
+        }
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
         let whole = own == (width, height);
@@ -12847,10 +12864,11 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(swap_chain_buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12871,7 +12889,10 @@ impl Host {
             }
         }
         // Update waitable swapchain latency dynamically if DLSS FG toggles.
-        let ll_policy = low_latency_policy(low_latency_enabled(), crate::dlssfg::generated_each() > 0);
+        let ll_policy = low_latency_policy(
+            low_latency_enabled() && !crate::slfg::live(),
+            crate::dlssfg::generated_each() > 0,
+        );
         if ll_policy.use_waitable_flag && p.max_latency != ll_policy.max_frame_latency {
             // SAFETY: live swapchain created with `FRAME_LATENCY_WAITABLE_OBJECT`.
             if unsafe { p.swap_chain.SetMaximumFrameLatency(ll_policy.max_frame_latency) }.is_ok() {
@@ -12882,7 +12903,9 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        if !crate::slfg::live()
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+        {
             p.meter.frame(p.hwnd);
             pix_hotkey_tick();
             return Some(false);
@@ -13001,8 +13024,15 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                let sl_live = crate::slfg::live();
+                if sl_live {
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                }
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
+                if sl_live {
+                    crate::slfg::after_present();
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13041,7 +13071,7 @@ impl Host {
                 )
             });
             TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -13050,14 +13080,34 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: swap_chain_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = if let Some((proxy_factory, proxy_queue)) = crate::slfg::swap_chain_factory(&factory) {
+                match proxy_factory
+                    .CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None)
+                    .and_then(|sc| sc.cast::<IDXGISwapChain3>())
+                {
+                    Ok(sc) => {
+                        crate::slfg::swap_chain_made(true, None);
+                        sc
+                    }
+                    Err(e) => {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                        desc.BufferCount = BUFFERS;
+                        desc.Flags = swap_chain_flags().0 as u32;
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                }
+            } else {
+                factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?
+            };
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -13075,7 +13125,10 @@ impl Host {
             copy.close();
             let mut waitable = None;
             let mut max_latency = 0u32;
-            let ll_policy = low_latency_policy(low_latency_enabled(), crate::dlssfg::generated_each() > 0);
+            let ll_policy = low_latency_policy(
+                low_latency_enabled() && !crate::slfg::live(),
+                crate::dlssfg::generated_each() > 0,
+            );
             if ll_policy.use_waitable_flag {
                 if let Err(e) = swap_chain.SetMaximumFrameLatency(ll_policy.max_frame_latency) {
                     tracing::warn!(error = %e, "swap chain: SetMaximumFrameLatency failed");

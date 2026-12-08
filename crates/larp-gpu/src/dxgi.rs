@@ -219,16 +219,45 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
+fn parse_resolution(raw: Option<&str>) -> Option<(u32, u32)> {
+    raw.and_then(|s| {
+        let s = s.trim();
+        let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+        let w = w.trim().parse::<u32>().ok()?;
+        let h = h.trim().parse::<u32>().ok()?;
+        ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+    })
+}
+
+fn parse_display_size(raw: Option<&str>) -> (u32, u32) {
+    parse_resolution(raw).unwrap_or((3840, 2160))
+}
+
+/// Explicitly requested output resolution from `LARP_RESOLUTION`, if valid.
+/// Used by `host::present` to cap the swap chain size so a 4K UI overlay plane
+/// cannot force a 4K swap chain (and 4x Streamline DLSS-G cost) on a 1080p run.
+pub(crate) fn requested_resolution() -> Option<(u32, u32)> {
+    static REQ: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *REQ.get_or_init(|| {
+        let env_val = std::env::var("LARP_RESOLUTION").ok();
+        parse_resolution(env_val.as_deref())
+    })
+}
+
+/// The size of the display the console reports: follows `LARP_RESOLUTION`
+/// when set (so the swap chain and Streamline DLSS-G run at the target
+/// resolution instead of 4K), otherwise defaults to 3840x2160.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
+        let env_val = std::env::var("LARP_RESOLUTION").ok();
+        let size = parse_display_size(env_val.as_deref());
+        tracing::info!(
+            width = size.0,
+            height = size.1,
+            from_env = env_val.is_some(),
+            "display: the mode reported to the title"
+        );
         size
     })
 }
@@ -279,3 +308,18 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::parse_display_size;
+
+    #[test]
+    fn display_size_honors_larp_resolution_and_falls_back_to_4k() {
+        assert_eq!(parse_display_size(Some("1920x1080")), (1920, 1080));
+        assert_eq!(parse_display_size(Some("2560X1440")), (2560, 1440));
+        assert_eq!(parse_display_size(Some(" 1280x720 ")), (1280, 720));
+        assert_eq!(parse_display_size(None), (3840, 2160));
+        assert_eq!(parse_display_size(Some("invalid")), (3840, 2160));
+        assert_eq!(parse_display_size(Some("100x100")), (3840, 2160));
+    }
+}

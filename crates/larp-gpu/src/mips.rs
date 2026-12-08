@@ -1693,10 +1693,10 @@ impl Store {
         let tex_cap = crate::pager::tex_pool_cap_bytes();
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         // If `LARP_TEX_POOL_MB` is active, also trim kept cold mips whenever
-        // `texheap` taken bytes exceed 65% of the streaming pool cap (leaving room
-        // for geometry pieces) so `streamed textures` cannot bloat into shared RAM.
+        // `texheap` taken bytes exceed 82% of the streaming pool cap (leaving
+        // headroom for active textures while preventing bloat into shared RAM).
         let cap_excess = if tex_cap > 0 {
-            let tex_ceil = tex_cap * 65 / 100;
+            let tex_ceil = tex_cap * 82 / 100;
             taken.saturating_sub(tex_ceil)
         } else {
             0

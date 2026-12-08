@@ -2,6 +2,19 @@
 
 All notable changes to **Valkyrie / CNF Build** are documented in this file.
 
+## [Streamline DLSS-G + NVIDIA Reflex (`slfg.rs`) & Texture Stability Polish]
+
+### NVIDIA Streamline + Reflex Integration (Dynamic Load & Clean NGX Fallback)
+- **Dynamic Streamline Backend (`crates/larp-gpu/src/slfg.rs` + `slfg/abi.rs`):** Loads `sl.interposer.dll` + plugins (`sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`) dynamically at runtime (zero static link dependency) with Authenticode verification (`WinVerifyTrust`, bypassable via `LARP_STREAMLINE_VERIFY=0`).
+- **Backend Selection (`LARP_FG_BACKEND=auto|streamline|ngx`, `-FgBackend`):** Defaults to `auto` (uses Streamline when DLLs are present and supported; otherwise falls back cleanly to NGX `dlssfg.rs` with clear console reporting `fg backend     streamline (...)` or `fg backend     ngx (fallback: ...)`).
+- **NVIDIA Reflex + PCL Markers (`crates/larp-gpu/src/reflex.rs`):** Routes `slReflexSetOptions`, `slReflexSleep`, and `slPCLSetMarker` (`SimulationStart/End`, `SubmitStart/End`, `PresentStart/End`) through Streamline when available (with NVAPI fallback when Streamline is absent), supports `LARP_REFLEX=off|on|boost` even with `-Fg off` on RTX 20/30/40/50, and automatically enforces minimum `Reflex=on` while Streamline DLSS-G is active.
+- **Ghosting Reduction (`crates/larp-gpu/src/dlssfg.rs`):** Feeds Streamline `sl::Constants` with identity clip-to-clip transforms (letting the title's motion vectors drive optical flow without edge ghosting) and `resizing()` cleanup on swap chain resize.
+- **Launcher (`scripts/play-larp.ps1`):** Added `-FgBackend auto|streamline|ngx`, non-blocking Streamline DLL pre-flight check, and Turing/Ampere (RTX 20/30) protection that disables unsupported DLSS-G while keeping NVIDIA Reflex active.
+
+### Texture Streaming Stability
+- Raised `max_tex_upgrades_per_frame` from `5.0` to `12.0` in `LARP_ENGINE_TUNING=performance_hq` and `performance` (`crates/larp-hle/src/settings.rs`) for faster high-res mip convergence.
+- Raised `LARP_TEX_POOL_MB` kept-mip trim ceiling from `65%` to `82%` in `crates/larp-gpu/src/mips.rs` to reduce redundant mip eviction while still preventing shared-RAM bloat.
+
 ## [Texture Streaming Pool Ceiling (`LARP_TEX_POOL_MB`) & High-IQ `0x6F8` Preset]
 
 ### Texture Streaming & Shared-RAM Elimination
@@ -65,5 +78,5 @@ All notable changes to **Valkyrie / CNF Build** are documented in this file.
   - Added NVIDIA Shader Heap check (`larp.exe nv-profile`) with auto-recommendation (`1024 MiB` for ≤ 8 GB VRAM, `2048 MiB` for ≥ 12 GB VRAM).
   - Added VRAM-aware auto-scaling for `-VramTrimPct` (`82%` on 8 GB, `86%` on 10 GB, `90%` on 12 GB+) while respecting manual overrides.
   - Added Ampere (`RTX 30` series) protection that avoids aggressive `-RtQuality fast` (`0x887A0006` TDR) unless explicitly requested.
-  - Removed all hardcoded personal paths (`E:\GTA VI\...`, `C:\Users\...`).
+  - Removed all hardcoded local personal paths from scripts and documentation.
 - Upgraded `scripts/check-gpu-tuning.ps1` to audit ReBAR (`BAR1`), NVIDIA Shader Heap, all 3 required DLLs, HAGS, Shader Cache guidance, Power Plan, Pagefile, free space, PSO cache, and PIX.

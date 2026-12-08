@@ -2,7 +2,7 @@
 .SYNOPSIS
     Compiles a replacement HLSL shader (debug -Zi -Qembed_debug + release -O3 -Qstrip_reflect),
     validates it with `larp.exe translate --validate --pipelines`, and updates ONLY that `.dxil`
-    in the target deployment folder (default: E:\GTA VI\Motores\Valkyrie\dist\shader-replace-fast\).
+    in the target deployment folder (default: `<repo>\dist\shader-replace-fast\`).
 .EXAMPLE
     .\scripts\debug-pix-shader.ps1 -Shader 456f02b52910aabc.pixel.hlsl
     .\scripts\debug-pix-shader.ps1 -Shader 456f02b52910aabc.pixel -LaunchPix
@@ -11,8 +11,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Shader,
     [ValidateSet('auto', 'replace-fast', 'replace')][string]$Folder = 'auto',
-    [string]$Cdxil = 'E:\GTA VI\Cache\pipelines\created-shaders.bin',
-    [string]$DeployDir = 'E:\GTA VI\Motores\Valkyrie\dist',
+    [string]$Cdxil = $(if ($env:LARP_CACHE_DIR) { Join-Path $env:LARP_CACHE_DIR 'pipelines\created-shaders.bin' } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'Cache\pipelines\created-shaders.bin' }),
+    [string]$DeployDir = $(Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [switch]$LaunchPix
 )
 
