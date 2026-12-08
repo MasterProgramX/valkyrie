@@ -1,0 +1,6 @@
+# 456f02b52910aabc (replace-fast): native SM 6.6 + FP16 internal blend for Top #2 DoF fullscreen pass.
+# Bindings: dynamic host constants via 456f02b52910aabc.pixel.interface (ud[2].z=heap_view_slot,
+# ud[2].w=view_heap_limit, slot-views keep).
+user 10 heap-view-slot
+user 11 view-heap-limit
+slot-views keep

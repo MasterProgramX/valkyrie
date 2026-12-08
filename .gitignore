@@ -1,0 +1,50 @@
+# Build artifacts
+/target/
+**/target/
+*.pdb
+*.lib
+*.exp
+*.obj
+*.o
+
+# Logs & runtime outputs
+log_larp.txt
+*.log
+*.dmp
+*.crash
+*.trace
+*.wpix
+
+# Caches & temporary files
+/Cache/
+/cache/
+*.bin
+*.dxil
+*.cso
+*.diff
+*.patch
+*.bak
+*.tmp
+*.off
+*_wip_*/
+
+# Proprietary / redistributable binaries & game assets (NEVER commit to Git)
+**/D3D12Core.dll
+**/D3D12SDKLayers.dll
+**/nvngx_dlss.dll
+**/nvngx_dlssg.dll
+**/sl.*.dll
+*.dll
+*.exe
+*.pak
+*.rpf
+*.xex
+*.xvd
+
+# Local deployment / user overrides
+/dist/
+.env
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
