@@ -186,11 +186,41 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Optional texture/streaming pool ceiling in bytes from `LARP_TEX_POOL_MB`
+/// (`0` = unset; minimum 512 MiB). Lowers `g_mem_stream_pool_budget` and all
+/// 10 `g_mem_stream_category_budgets` proportionally in [`lower_budget`], and
+/// caps kept-mip retention in `crate::mips::Store::trim`.
+pub(crate) fn tex_pool_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_TEX_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 512)
+            .map_or(0, |mb| (mb << 20) & !0xFFFF)
+    })
+}
+
+fn effective_budget_bytes(cli_budget: u64, tex_pool_cap: u64) -> u64 {
+    match (cli_budget & !0xFFFF, tex_pool_cap & !0xFFFF) {
+        (0, c) => c,
+        (b, 0) => b,
+        (b, c) => b.min(c),
+    }
+}
+
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let cli = ASKED.load(Relaxed);
+    let tex_cap = tex_pool_cap_bytes();
+    let asked = effective_budget_bytes(cli, tex_cap);
     if asked == 0 {
         return;
     }
+    let source = if tex_cap != 0 && (cli == 0 || tex_cap <= cli) {
+        "LARP_TEX_POOL_MB"
+    } else {
+        "--stream-budget"
+    };
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -198,7 +228,8 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            source,
+            "streamed memory: the budget asked for ({source}) is not below the title's, which stays"
         );
         return;
     }
@@ -217,8 +248,13 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    println!(
+        "stream pool    budget lowered {} MB -> {} MB ({source})",
+        own >> 20,
+        asked >> 20
+    );
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({source}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),
@@ -1040,4 +1076,19 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_stream_budget_picks_lower_of_cli_and_tex_pool_cap() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(effective_budget_bytes(0, 0), 0);
+        assert_eq!(effective_budget_bytes(mb(2500), 0), mb(2500));
+        assert_eq!(effective_budget_bytes(0, mb(1800)), mb(1800));
+        assert_eq!(effective_budget_bytes(mb(2500), mb(1800)), mb(1800));
+        assert_eq!(effective_budget_bytes(mb(1600), mb(1800)), mb(1600));
+    }
 }

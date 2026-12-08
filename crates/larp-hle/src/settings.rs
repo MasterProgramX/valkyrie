@@ -837,8 +837,8 @@ fn thread() -> String {
 }
 
 /// Engine-level performance presets applied safely through `frame_settings_mgr_apply`
-/// (`LARP_ENGINE_TUNING=off|balanced|performance`, default `off`). Individual settings
-/// or `LARP_RT_PROFILE` still override any field explicitly configured by the user.
+/// (`LARP_ENGINE_TUNING=off|balanced|performance_hq|performance`, default `off`).
+/// Individual settings or `LARP_RT_PROFILE` still override any field explicitly configured.
 fn engine_tuning_fields(mode: &str) -> Option<(&'static str, &'static [(&'static str, f64)])> {
     const BALANCED: &[(&str, f64)] = &[
         ("small_cull_threshold", 1.0),
@@ -853,21 +853,95 @@ fn engine_tuning_fields(mode: &str) -> Option<(&'static str, &'static [(&'static
         ("rt_lod_light_shadows", 0.0),
         ("rt_dynamic_shadows", 0.0),
         ("ssro_sample_count", 2.0),
+        ("motion_blur", 0.0),
+        ("lens_flares_screen_res_div_exponent", 2.0),
+    ];
+    // High-IQ 30+ FPS preset: keeps nearby sharpness, primary sun shadows, lighting,
+    // and hero/NPC/vehicle textures intact while cutting invisible/distant GPU cost.
+    const PERFORMANCE_HQ: &[(&str, f64)] = &[
+        ("small_cull_threshold", 2.0),
+        ("lod_scale", 0.75),
+        ("grass_lod", 0.75),
+        ("global_illumination_quality", 1.0),
+        ("reflection_quality", 1.0),
+        ("mirror_quality", 0.0),
+        ("local_shadow_quality", 1.0),
+        ("shadow_soft_shadows", 1.0),
+        ("directional_screen_space_shadow_quality", 1.0),
+        ("world_height_shadow_quality", 1.0),
+        ("shadow_grass_shadows", 0.0),
+        ("shadow_long_shadows", 0.0),
+        ("shadow_particle_shadows", 0.0),
+        ("tree_tessellation_enabled", 0.0),
+        ("tessellation", 1.0),
+        ("imposter_quality", 1.0),
+        ("volumetrics_quality", 0.0),
+        ("volumetrics_lighting_quality", 1.0),
+        ("volumetrics_raymarch_resolution_unclamped", 0.0),
+        ("water_reflection_res_x", 512.0),
+        ("water_reflection_res_y", 256.0),
+        ("water_lighting_quality", 1.0),
+        ("water_simulation_quality", 1.0),
+        ("water_surface_wave_sim_quality", 1.0),
+        ("water_tessellation_quality", 1.0),
+        ("hair_simulation_quality", 1.0),
+        ("hair_gpu_memory_budget", 1.0),
+        ("fur_display_quality", 1.0),
+        ("deepsurface_quality", 1.0),
+        ("pom_quality", 1.0),
+        ("particle_quality", 1.0),
+        ("decal_quality", 1.0),
+        ("alpha_transmission", 1.0),
+        ("subsurface_scatter_quality", 1.0),
+        ("motion_blur", 0.0),
+        ("lens_flares_screen_res_div_exponent", 2.0),
+        ("vrs_enabled", 1.0),
+        ("bvh_quality", 0.0),
+        ("rt_directional_shadows", 0.0),
+        ("rt_local_shadows", 0.0),
+        ("rt_lod_light_shadows", 0.0),
+        ("rt_dynamic_shadows", 0.0),
+        ("ssro_sample_count", 1.0),
+        ("max_tex_upgrades_per_frame", 5.0),
     ];
     const PERFORMANCE: &[(&str, f64)] = &[
         ("small_cull_threshold", 2.0),
         ("lod_scale", 0.5),
         ("grass_lod", 0.5),
+        ("global_illumination_quality", 1.0),
+        ("reflection_quality", 1.0),
+        ("mirror_quality", 0.0),
+        ("local_shadow_quality", 1.0),
+        ("shadow_soft_shadows", 1.0),
+        ("directional_screen_space_shadow_quality", 1.0),
+        ("world_height_shadow_quality", 1.0),
         ("shadow_grass_shadows", 0.0),
         ("shadow_long_shadows", 0.0),
         ("shadow_particle_shadows", 0.0),
         ("tree_quality", 1.0),
         ("tree_tessellation_enabled", 0.0),
         ("tessellation", 1.0),
+        ("imposter_quality", 1.0),
         ("volumetrics_quality", 0.0),
         ("volumetrics_lighting_quality", 1.0),
         ("volumetrics_raymarch_resolution_unclamped", 0.0),
+        ("water_reflection_res_x", 512.0),
+        ("water_reflection_res_y", 256.0),
+        ("water_lighting_quality", 1.0),
+        ("water_simulation_quality", 1.0),
+        ("water_surface_wave_sim_quality", 1.0),
         ("water_tessellation_quality", 1.0),
+        ("hair_simulation_quality", 1.0),
+        ("hair_gpu_memory_budget", 1.0),
+        ("fur_display_quality", 1.0),
+        ("deepsurface_quality", 1.0),
+        ("pom_quality", 1.0),
+        ("particle_quality", 1.0),
+        ("decal_quality", 1.0),
+        ("alpha_transmission", 1.0),
+        ("subsurface_scatter_quality", 1.0),
+        ("motion_blur", 0.0),
+        ("lens_flares_screen_res_div_exponent", 2.0),
         ("vrs_enabled", 1.0),
         ("bvh_quality", 0.0),
         ("rt_directional_shadows", 0.0),
@@ -879,6 +953,7 @@ fn engine_tuning_fields(mode: &str) -> Option<(&'static str, &'static [(&'static
     ];
     match mode.trim().to_ascii_lowercase().as_str() {
         "balanced" => Some(("balanced", BALANCED)),
+        "performance_hq" | "performance-hq" => Some(("performance_hq", PERFORMANCE_HQ)),
         "performance" => Some(("performance", PERFORMANCE)),
         _ => None,
     }
@@ -897,7 +972,7 @@ mod engine_tuning_tests {
     fn engine_tuning_presets_only_reference_valid_block_settings() {
         assert!(engine_tuning_fields("off").is_none());
         assert!(engine_tuning_fields("").is_none());
-        for mode in ["balanced", "performance"] {
+        for mode in ["balanced", "performance_hq", "performance"] {
             let (name, fields) = engine_tuning_fields(mode).expect("preset");
             assert_eq!(name, mode);
             assert!(!fields.is_empty());

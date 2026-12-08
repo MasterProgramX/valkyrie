@@ -1690,12 +1690,23 @@ impl Store {
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = crate::cardmem::trim_asked(&f);
-        if asked == 0 {
+        let tex_cap = crate::pager::tex_pool_cap_bytes();
+        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        // If `LARP_TEX_POOL_MB` is active, also trim kept cold mips whenever
+        // `texheap` taken bytes exceed 65% of the streaming pool cap (leaving room
+        // for geometry pieces) so `streamed textures` cannot bloat into shared RAM.
+        let cap_excess = if tex_cap > 0 {
+            let tex_ceil = tex_cap * 65 / 100;
+            taken.saturating_sub(tex_ceil)
+        } else {
+            0
+        };
+        let target_free = asked.max(cap_excess);
+        if target_free == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        while free < target_free {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }

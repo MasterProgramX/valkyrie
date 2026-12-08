@@ -18,7 +18,8 @@ param(
     [ValidateSet('series_x', 'series_s')][string]$ConsoleProfile = 'series_x',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [ValidateRange(0, 32768)][int]$TitleMemMb = 0,
-    [ValidateSet('off', 'balanced', 'performance')][string]$EngineTuning = 'off',
+    [ValidateRange(0, 16384)][int]$TexPoolMb = 0,
+    [ValidateSet('off', 'balanced', 'performance_hq', 'performance')][string]$EngineTuning = 'off',
     [ValidateSet('3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720')][string]$Resolution = '1920x1080',
     [ValidateSet('native', 'dlaa', 'quality', 'balanced', 'performance', 'off')][string]$UpscaleMode = 'native',
     [ValidateSet('quality', 'balanced', 'performance', 'dlaa', 'off')][string]$Dlss = 'off',
@@ -232,7 +233,7 @@ if (-not $PSBoundParameters.ContainsKey('VramTrimPct') -and $VramTrimPct -eq 0 -
     } elseif ($gpuVramMb -ge 9216) {
         $effVramTrimPct = 86
     } else {
-        $effVramTrimPct = 82
+        $effVramTrimPct = 76
     }
 }
 
@@ -360,6 +361,7 @@ foreach ($name in @(
     'LARP_OPT_SKIP_UNTOUCHED_LISTS',
     'LARP_DEVICE_TYPE',
     'LARP_TITLE_MEM_MB',
+    'LARP_TEX_POOL_MB',
     'LARP_ENGINE_TUNING',
     'LARP_GPU_SHADER_TOP'
 )) {
@@ -409,6 +411,9 @@ $effDeviceType = if ($effConsoleCli -eq 'series-s') { 'series_s' } else { 'serie
 $env:LARP_DEVICE_TYPE              = $effDeviceType
 if ($TitleMemMb -gt 0) {
     $env:LARP_TITLE_MEM_MB         = [string]$TitleMemMb
+}
+if ($TexPoolMb -gt 0) {
+    $env:LARP_TEX_POOL_MB          = [string]$TexPoolMb
 }
 $env:LARP_ENGINE_TUNING            = $EngineTuning
 if (-not [string]::IsNullOrWhiteSpace($ShaderOptMask)) {
@@ -478,7 +483,7 @@ $optMaskLabel = if (-not [string]::IsNullOrWhiteSpace($ShaderOptMask)) { $Shader
 $gpuLabel     = if (-not [string]::IsNullOrWhiteSpace($gpuName)) { "$gpuName (${gpuVramMb} MiB)" } else { 'unknown' }
 
 Write-Host "[CNF Build] Exe: $gameExe | GPU: $gpuLabel" -ForegroundColor Cyan
-Write-Host "[CNF Build] Runner=$exeName, Profile=$Profile, ConsoleProfile=$effDeviceType, TitleMemMb=$TitleMemMb, EngineTuning=$EngineTuning, Res=$Resolution, Upscale=$effUpscale, FG=$($env:LARP_FRAME_GENERATION), Reflex=$($env:LARP_REFLEX), LowLatency=$($env:LARP_LOW_LATENCY), CardBudget=$budgetLabel, WatchCache=$($env:LARP_WATCH_REGION_CACHE)" -ForegroundColor Cyan
+Write-Host "[CNF Build] Runner=$exeName, Profile=$Profile, ConsoleProfile=$effDeviceType, TitleMemMb=$TitleMemMb, TexPoolMb=$TexPoolMb, EngineTuning=$EngineTuning, Res=$Resolution, Upscale=$effUpscale, FG=$($env:LARP_FRAME_GENERATION), Reflex=$($env:LARP_REFLEX), LowLatency=$($env:LARP_LOW_LATENCY), CardBudget=$budgetLabel, WatchCache=$($env:LARP_WATCH_REGION_CACHE)" -ForegroundColor Cyan
 Write-Host "[CNF Build] Tuning: VramTrim=$trimLabel, VramOpt=$($env:LARP_VRAM_OPT), CopyQueueOpt=$($env:LARP_COPY_QUEUE_OPT), AsyncCompute=$($env:LARP_ASYNC_COMPUTE), TexStage=$stageLabel, Subrender=$subLabel, RtQuality=$effRtQuality (RtProfile=$rtLabel), ShaderQuality=$effShaderQuality, ShaderOptExt=$($env:LARP_SHADER_OPT_EXT) (mask=$optMaskLabel, QuadOp=$($env:LARP_SHADER_QUAD_OP), FastMath=$($env:LARP_SHADER_FAST_MATH), FP16=$($env:LARP_SHADER_FP16), NativeFP16=$($env:LARP_SHADER_NATIVE_FP16), VgprOpt=$($env:LARP_SHADER_VGPR_OPT)), OptBarriers=$($env:LARP_OPT_BARRIERS), PsoPreload=$($env:LARP_PSO_PRELOAD_GRAPHICS) (Precompile=$($env:LARP_PRECOMPILE_MODE)), BlasCompact=$($env:LARP_BLAS_COMPACT), ShadowPool=$($env:LARP_SHADOW_POOL), HeapFeedCoalesce=$($env:LARP_HEAPFEED_COALESCE), PsoCache=$($env:LARP_PSO_CONTENT_CACHE), Stripes=$($env:LARP_DESCRIPTOR_STRIPES), SkipUntouched=$($env:LARP_OPT_SKIP_UNTOUCHED_LISTS), GpuTop=$($GpuTop.IsPresent)" -ForegroundColor DarkGray
 if ($useDiag) {
     Write-Warning 'Diagnostic runner (larp-diag.exe / -GpuTop) adds heavy CPU recording & timestamp query overhead; omit -GpuTop/-Diag for real FPS and smooth gameplay.'

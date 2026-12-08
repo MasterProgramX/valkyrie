@@ -2,6 +2,15 @@
 
 All notable changes to **Valkyrie / CNF Build** are documented in this file.
 
+## [Texture Streaming Pool Ceiling (`LARP_TEX_POOL_MB`) & High-IQ `0x6F8` Preset]
+
+### Texture Streaming & Shared-RAM Elimination
+- **`LARP_TEX_POOL_MB=<MB>` (`-TexPoolMb`):** Lowers the engine's internal streaming pool budget (`g_mem_stream_pool_budget` + all 10 `g_mem_stream_category_budgets` in `pager.rs`) AND enforces a 65% kept-mip ceiling in `mips::Store::trim()`, preventing `streamed textures` from expanding into freed RT/geometry VRAM and draining `shared` RAM spillover on 8 GB GPUs.
+- Lowered auto `-VramTrimPct` on `<= 8 GB` GPUs from `82%` to `76%` in `play-larp.ps1` (keeping `86%` on 10 GB and `90%` on 12 GB+).
+
+### Expanded `0x6F8` Engine Tuning (`performance_hq` + `performance`)
+- Added **`LARP_ENGINE_TUNING=performance_hq`** (and upgraded `performance` / `balanced`): preserves nearby sharpness, primary sun shadows, core lighting, and hero/NPC/vehicle textures while cutting distant/invisible GPU work (`motion_blur=0`, `global_illumination_quality=1`, `reflection_quality=1`, `mirror_quality=0`, `local_shadow_quality=1`, `shadow_soft_shadows=1`, `directional_screen_space_shadow_quality=1`, `world_height_shadow_quality=1`, `water_reflection_res=512x256`, `water_*_quality=1`, `hair/fur/pom/deepsurface/particle/decal/alpha_transmission/sss=1`, `lens_flares_screen_res_div_exponent=2`).
+
 ## [HLE Console/Memory Overrides & Engine-Level Performance Tuning]
 
 ### HLE (`larp-hle` / `larp-gpu::console`)
