@@ -78,11 +78,22 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    larp_hle::console::set(match console {
+    let env_console = larp_hle::console::from_env();
+    let eff_console = env_console.unwrap_or(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
-    println!("console        {}", larp_hle::console::current().name());
+    larp_hle::console::set(eff_console);
+    let custom_mem = larp_hle::console::init_title_mem_from_env();
+    let (gpu_mem, std_mem) = larp_hle::console::title_memory_effective();
+    println!(
+        "console        {} (ConsoleMode={:#x}{}, title_mem={} MiB [{}])",
+        eff_console.name(),
+        eff_console.console_mode(),
+        if env_console.is_some() { ", via LARP_DEVICE_TYPE" } else { "" },
+        (gpu_mem + std_mem) >> 20,
+        if custom_mem.is_some() { "LARP_TITLE_MEM_MB" } else { "default" },
+    );
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -150,6 +161,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::engine_tuning::audit_mapped_image(image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

@@ -2,6 +2,17 @@
 
 All notable changes to **Valkyrie / CNF Build** are documented in this file.
 
+## [HLE Console/Memory Overrides & Engine-Level Performance Tuning]
+
+### HLE (`larp-hle` / `larp-gpu::console`)
+- **`LARP_DEVICE_TYPE=series_x|series_s`:** Controls the reported console SKU (`ConsoleMode=0x64` vs `0x60` via `RegQueryValueExW`, confirmed at `RVA 0x55debc9` / `XboxSeriesS` branch `RVA 0x5c8f630`).
+- **`LARP_TITLE_MEM_MB=<MB>`:** Caps total title memory reported to both `XMemGetWorkingSetStatistics`/`XMemTransferMemory` (`xmem.rs`) and `GlobalMemoryStatusEx` (newly intercepted in `kernel.rs`, confirmed at `RVA 0x55fdeb3`).
+
+### Engine-Level Settings Tuning (`LARP_ENGINE_TUNING=off|balanced|performance`)
+- Added `LARP_ENGINE_TUNING` (`off` default) applied safely through the verified `frame_settings_mgr_apply` `0x6F8`-byte settings block hook (`settings.rs`), tuning draw-call cull threshold (`small_cull_threshold`), `lod_scale`, `grass_lod`, `shadow_grass_shadows`, `tree_tessellation_enabled`, `volumetrics_quality`, `vrs_enabled`, `bvh_quality`, RT shadow tiers, `ssro_sample_count`, and `max_tex_upgrades_per_frame` with full before/after logging.
+- Added `apps/larp/src/engine_tuning.rs` with strict AOB signature verification (`matches_aob` / `patch_if_matches` + unit tests) and load-time read-only audit of the mapped image.
+- Exposed `-ConsoleProfile`, `-TitleMemMb`, and `-EngineTuning` in `scripts/play-larp.ps1`.
+
 ## [GPU Core Optimization Pass — VRAM, Wave Occupancy & Barriers]
 
 ### VRAM & Shared-RAM Spillover Reduction (`LARP_VRAM_OPT`)

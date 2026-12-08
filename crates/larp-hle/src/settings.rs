@@ -613,6 +613,26 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    if let Some((mode_name, fields)) = engine_tuning_fields_from_env() {
+        for &(key, val) in fields {
+            if let Some(o) = s.opts.iter_mut().find(|o| o.def.key == key) {
+                // SAFETY: the caller's block.
+                let Some(was) = (unsafe { get(block, o.def.target) }) else {
+                    continue;
+                };
+                if first && o.title.is_none() {
+                    o.title = Some(was);
+                }
+                if o.written().is_none() {
+                    // SAFETY: as above, writable.
+                    unsafe { put(block, o.def.target, val) };
+                    if first {
+                        ours.push(format!("{key} {} (engine_tuning={mode_name}, title's {})", o.number(val), o.number(was)));
+                    }
+                }
+            }
+        }
+    }
     let rt_profile = s
         .opts
         .iter()
@@ -814,4 +834,80 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+/// Engine-level performance presets applied safely through `frame_settings_mgr_apply`
+/// (`LARP_ENGINE_TUNING=off|balanced|performance`, default `off`). Individual settings
+/// or `LARP_RT_PROFILE` still override any field explicitly configured by the user.
+fn engine_tuning_fields(mode: &str) -> Option<(&'static str, &'static [(&'static str, f64)])> {
+    const BALANCED: &[(&str, f64)] = &[
+        ("small_cull_threshold", 1.0),
+        ("lod_scale", 0.75),
+        ("grass_lod", 0.75),
+        ("shadow_grass_shadows", 1.0),
+        ("shadow_particle_shadows", 0.0),
+        ("tree_tessellation_enabled", 0.0),
+        ("volumetrics_quality", 1.0),
+        ("volumetrics_raymarch_resolution_unclamped", 0.0),
+        ("vrs_enabled", 1.0),
+        ("rt_lod_light_shadows", 0.0),
+        ("rt_dynamic_shadows", 0.0),
+        ("ssro_sample_count", 2.0),
+    ];
+    const PERFORMANCE: &[(&str, f64)] = &[
+        ("small_cull_threshold", 2.0),
+        ("lod_scale", 0.5),
+        ("grass_lod", 0.5),
+        ("shadow_grass_shadows", 0.0),
+        ("shadow_long_shadows", 0.0),
+        ("shadow_particle_shadows", 0.0),
+        ("tree_quality", 1.0),
+        ("tree_tessellation_enabled", 0.0),
+        ("tessellation", 1.0),
+        ("volumetrics_quality", 0.0),
+        ("volumetrics_lighting_quality", 1.0),
+        ("volumetrics_raymarch_resolution_unclamped", 0.0),
+        ("water_tessellation_quality", 1.0),
+        ("vrs_enabled", 1.0),
+        ("bvh_quality", 0.0),
+        ("rt_directional_shadows", 0.0),
+        ("rt_local_shadows", 0.0),
+        ("rt_lod_light_shadows", 0.0),
+        ("rt_dynamic_shadows", 0.0),
+        ("ssro_sample_count", 1.0),
+        ("max_tex_upgrades_per_frame", 5.0),
+    ];
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "balanced" => Some(("balanced", BALANCED)),
+        "performance" => Some(("performance", PERFORMANCE)),
+        _ => None,
+    }
+}
+
+fn engine_tuning_fields_from_env() -> Option<(&'static str, &'static [(&'static str, f64)])> {
+    let raw = std::env::var("LARP_ENGINE_TUNING").ok()?;
+    engine_tuning_fields(&raw)
+}
+
+#[cfg(test)]
+mod engine_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn engine_tuning_presets_only_reference_valid_block_settings() {
+        assert!(engine_tuning_fields("off").is_none());
+        assert!(engine_tuning_fields("").is_none());
+        for mode in ["balanced", "performance"] {
+            let (name, fields) = engine_tuning_fields(mode).expect("preset");
+            assert_eq!(name, mode);
+            assert!(!fields.is_empty());
+            for &(key, _) in fields {
+                let def = SETTINGS
+                    .iter()
+                    .find(|s| s.key == key)
+                    .unwrap_or_else(|| panic!("unknown setting key {key} in {mode}"));
+                assert!(def.target.in_block(), "{key} must target the title settings block");
+            }
+        }
+    }
 }

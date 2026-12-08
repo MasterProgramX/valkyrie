@@ -448,6 +448,54 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+#[repr(C)]
+pub struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
+
+/// Intercepts `GlobalMemoryStatusEx` (called by the title at startup) and caps
+/// reported physical memory when `LARP_TITLE_MEM_MB` is configured (`>= 1024`).
+pub extern "system" fn GlobalMemoryStatusEx(out: *mut MemoryStatusEx) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let ok = crate::modules::files::host!(
+        "kernel32.dll",
+        "GlobalMemoryStatusEx": extern "system" fn(*mut MemoryStatusEx) -> i32
+    )(out);
+    if ok != 0 {
+        let cap_mb = larp_gpu::console::title_mem_mb_override();
+        if cap_mb >= 1024 {
+            let cap_bytes = cap_mb << 20;
+            // SAFETY: non-null writable `MEMORYSTATUSEX` just populated by host.
+            unsafe {
+                let s = &mut *out;
+                if s.ull_total_phys > cap_bytes {
+                    s.ull_total_phys = cap_bytes;
+                }
+                if s.ull_avail_phys > cap_bytes {
+                    s.ull_avail_phys = cap_bytes;
+                }
+            }
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(cap_mb, "GlobalMemoryStatusEx: capped reported physical RAM (LARP_TITLE_MEM_MB)");
+            });
+        }
+    }
+    ok
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -461,6 +509,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-sysinfo-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
@@ -486,6 +535,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
+            hle_export!(GlobalMemoryStatusEx),
         ],
     }
 }
