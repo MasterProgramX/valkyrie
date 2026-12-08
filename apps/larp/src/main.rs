@@ -10,6 +10,8 @@ mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+#[cfg(windows)]
+mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
@@ -126,6 +128,20 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        remove: bool,
+        /// Extra executable names to include alongside `larp.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -185,9 +201,37 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            #[cfg(windows)]
+            {
+                let own = nvprofile::own_name();
+                if let Some(line) = nv_heap_log_line(nvprofile::query_heap_mb(&own)) {
+                    println!("nvidia         {line}");
+                }
+            }
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
+        }
     }
+}
+
+#[cfg(windows)]
+fn nv_heap_log_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
 }
 
 fn show_config() -> Result<()> {
@@ -216,4 +260,30 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(nv_heap_log_line(None), None);
+        assert_eq!(
+            nv_heap_log_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+        );
+        assert_eq!(
+            nv_heap_log_line(Some(Some(2048))).as_deref(),
+            Some("shader heap: 2048 MiB, from the driver profile")
+        );
+    }
+
+    #[test]
+    fn nv_profile_cli_flags_parse_and_validate() {
+        assert!(Cli::try_parse_from(["larp", "nv-profile"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--mb", "1024", "--exe", "larp-diag.exe"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove", "--mb", "1024"]).is_err());
+    }
 }
