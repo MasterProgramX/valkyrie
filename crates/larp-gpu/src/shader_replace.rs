@@ -225,32 +225,39 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// Parses Vertical Slice #3 master switch (`LARP_RE_SLICE3`) and granular switch
+/// (`LARP_SHADER_REPLACE_CLEAN`). Both default to enabled (`1`).
+pub(crate) fn parse_clean_replace_switch(master: Option<&str>, specific: Option<&str>) -> bool {
+    let enabled = |v: Option<&str>| {
+        !matches!(
+            v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    };
+    enabled(master) && enabled(specific)
+}
+
+/// Whether the isolated FP32-clean replacement folder (`shader-replace-clean\`) is enabled
+/// (`LARP_RE_SLICE3` + `LARP_SHADER_REPLACE_CLEAN`, default on — compatible with `-Profile ultra`).
+pub(crate) fn clean_replace_enabled() -> bool {
+    parse_clean_replace_switch(
+        std::env::var("LARP_RE_SLICE3").ok().as_deref(),
+        std::env::var("LARP_SHADER_REPLACE_CLEAN").ok().as_deref(),
+    )
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
-    let mut files = HashMap::new();
-    let mut refused = read_dir_into(dir, &mut files)?;
+    let clean_dir = clean_replace_enabled().then(|| clean_folder(dir)).flatten();
     let fast = std::env::var("LARP_SHADER_QUALITY")
         .is_ok_and(|v| v.trim().eq_ignore_ascii_case("fast"));
-    let mut fast_overrides = 0usize;
-    let mut fast_dir_used: Option<PathBuf> = None;
-    if fast && let Some(fast_dir) = fast_folder(dir) {
-        let mut fast_files = HashMap::new();
-        match read_dir_into(&fast_dir, &mut fast_files) {
-            Ok(fast_refused) => {
-                refused += fast_refused;
-                fast_overrides = fast_files.len();
-                for (k, v) in fast_files {
-                    files.insert(k, v);
-                }
-                fast_dir_used = Some(fast_dir);
-            }
-            Err(why) => {
-                tracing::warn!(folder = %fast_dir.display(), "shader replacements fast folder skipped: {why}");
-            }
-        }
-    }
+    let fast_dir = fast.then(|| fast_folder(dir)).flatten();
+    let (files, refused, clean_overrides, fast_overrides, clean_dir_used, fast_dir_used) =
+        read_with_layers(dir, clean_dir.as_deref(), fast_dir.as_deref())?;
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
+        clean_folder = ?clean_dir_used.as_ref().map(|p| p.display().to_string()),
+        clean_overrides,
         fast_folder = ?fast_dir_used.as_ref().map(|p| p.display().to_string()),
         fast_overrides,
         usable = files.len(),
@@ -260,6 +267,87 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         "shader replacements: folder read"
     );
     Ok(files)
+}
+
+type LayeredRead = (
+    HashMap<(String, &'static str), File>,
+    u64,
+    usize,
+    usize,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
+
+/// Reads `base_dir`, then optionally overlays `clean_dir` (FP32-clean verified replacements,
+/// active even in `-Profile ultra`), then optionally overlays `fast_dir` (`LARP_SHADER_QUALITY=fast`).
+fn read_with_layers(
+    base_dir: &Path,
+    clean_dir: Option<&Path>,
+    fast_dir: Option<&Path>,
+) -> Result<LayeredRead, String> {
+    let mut files = HashMap::new();
+    let mut refused = read_dir_into(base_dir, &mut files)?;
+    let mut clean_overrides = 0usize;
+    let mut clean_dir_used: Option<PathBuf> = None;
+    if let Some(cdir) = clean_dir {
+        let mut clean_files = HashMap::new();
+        match read_dir_into(cdir, &mut clean_files) {
+            Ok(clean_refused) => {
+                refused += clean_refused;
+                clean_overrides = clean_files.len();
+                for (k, v) in clean_files {
+                    files.insert(k, v);
+                }
+                clean_dir_used = Some(cdir.to_path_buf());
+            }
+            Err(why) => {
+                tracing::warn!(folder = %cdir.display(), "shader replacements clean folder skipped: {why}");
+            }
+        }
+    }
+    let mut fast_overrides = 0usize;
+    let mut fast_dir_used: Option<PathBuf> = None;
+    if let Some(fdir) = fast_dir {
+        let mut fast_files = HashMap::new();
+        match read_dir_into(fdir, &mut fast_files) {
+            Ok(fast_refused) => {
+                refused += fast_refused;
+                fast_overrides = fast_files.len();
+                for (k, v) in fast_files {
+                    files.insert(k, v);
+                }
+                fast_dir_used = Some(fdir.to_path_buf());
+            }
+            Err(why) => {
+                tracing::warn!(folder = %fdir.display(), "shader replacements fast folder skipped: {why}");
+            }
+        }
+    }
+    Ok((files, refused, clean_overrides, fast_overrides, clean_dir_used, fast_dir_used))
+}
+
+/// Companion FP32-clean replacement folder (`LARP_SHADER_REPLACE_CLEAN_DIR`, sibling
+/// `<dir>/../shader-replace-clean`, or `<exe_dir>\shader-replace-clean` /
+/// `<exe_dir>\..\..\shader-replace-clean`).
+fn clean_folder(base_dir: &Path) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE_CLEAN_DIR").filter(|d| !d.is_empty()) {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(sibling) = base_dir.parent().map(|p| p.join("shader-replace-clean"))
+        && sibling.is_dir()
+    {
+        return Some(sibling);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let at = exe.parent()?;
+    [Some(at), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace-clean"))
+        .find(|d| d.is_dir())
 }
 
 /// Companion fast replacement folder (`LARP_SHADER_REPLACE_FAST`, sibling
@@ -998,5 +1086,143 @@ mod tests {
         assert_eq!(host.slot_views, vec![(1, 3)]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_slice3_clean_replace_switch_and_layer_precedence() {
+        assert!(parse_clean_replace_switch(None, None));
+        assert!(parse_clean_replace_switch(Some("1"), None));
+        assert!(!parse_clean_replace_switch(Some("0"), None));
+        assert!(!parse_clean_replace_switch(Some("off"), Some("1")));
+        assert!(!parse_clean_replace_switch(Some("1"), Some("0")));
+        assert!(!parse_clean_replace_switch(None, Some("false")));
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let clean_src = repo.join("shaders").join("replace-clean");
+        let expected_shaders: [(&str, &str); 13] = [
+            // Lote 1 Pixel Shaders (Slice #5)
+            ("456f02b52910aabc", "pixel"),
+            ("b4cd8ffc694ed96e", "pixel"),
+            ("3084ebdc38f9b9ec", "pixel"),
+            ("a1f23b1756077215", "pixel"),
+            // Lote 2 Compute Shaders (Slice #6)
+            ("f22a76fcb967ee59", "compute"),
+            ("6871d6e4b3ac9a10", "compute"),
+            ("926c46bab3b86bd6", "compute"),
+            ("a10179ab7eda0dc3", "compute"),
+            // Lote 3 DXR Compute Shaders (Slice #7)
+            ("3592426e3e9142d8", "compute"),
+            ("b58eb3ca6ee46427", "compute"),
+            ("6d7fe7745ab9c6d8", "compute"),
+            // Top #1 + #4 G-Buffer Twins (decompiled 1:1 via dxil-spirv + spirv-cross)
+            ("6539386abadf88c7", "pixel"),
+            ("64ea0f3428db6a24", "pixel"),
+        ];
+        // Regression guard: foliage Pair B caused opaque grass cards / z-fighting flicker
+        // (SampleGrad drops sampler MipLODBias + non-exact alpha-test vs depth prepass)
+        // and must stay excluded from replace-clean.
+        for excluded in ["d9fcb8a4425fc59b", "43fc2af1f70920f1"] {
+            assert!(
+                !clean_src.join(format!("{excluded}.pixel.hlsl")).exists(),
+                "foliage Pair B shader {excluded} must remain excluded from shaders/replace-clean"
+            );
+        }
+        // Discover every .hlsl (pixel/compute/vertex/mesh) in shaders/replace-clean so no shader bypasses audit.
+        let mut discovered: Vec<(String, String)> = std::fs::read_dir(&clean_src)
+            .expect("shaders/replace-clean must exist")
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stem = name.strip_suffix(".hlsl")?;
+                let (hash, stage) = stem.split_once('.')?;
+                Some((hash.to_owned(), stage.to_owned()))
+            })
+            .collect();
+        discovered.sort();
+        for (hash, stage) in expected_shaders {
+            assert!(
+                discovered.iter().any(|(h, s)| h == hash && s == stage),
+                "expected clean shader {hash}.{stage}.hlsl missing from shaders/replace-clean"
+            );
+        }
+        for (hash, stage) in &discovered {
+            let hlsl_path = clean_src.join(format!("{hash}.{stage}.hlsl"));
+            let src = std::fs::read_to_string(&hlsl_path)
+                .unwrap_or_else(|e| panic!("missing {}: {e}", hlsl_path.display()));
+            // Strip comment lines before checking forbidden tokens so doc comments can name them.
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!code.contains("min16float"), "{hash}.{stage} must not use min16float");
+            assert!(!code.contains("float16_t"), "{hash}.{stage} must not use float16_t");
+            assert!(!code.contains("half "), "{hash}.{stage} must not use half");
+            assert!(!code.contains("half2"), "{hash}.{stage} must not use half2");
+            assert!(!code.contains("half3"), "{hash}.{stage} must not use half3");
+            assert!(!code.contains("half4"), "{hash}.{stage} must not use half4");
+            assert!(!code.contains("QuadReadLaneAt"), "{hash}.{stage} must not use QuadReadLaneAt");
+            if stage == "pixel" {
+                assert!(!code.contains("f32tof16"), "{hash}.{stage} must not quantize FP32 inputs via f32tof16");
+                let iface_path = clean_src.join(format!("{hash}.pixel.interface"));
+                let iface = read_interface(&iface_path).expect("clean .interface must parse");
+                assert!(iface.keep_slot_views, "{hash}.pixel.interface must preserve slot-views");
+            }
+        }
+
+        // If `target/shader-replace-clean` has already been compiled by `apps/larp/build.rs`,
+        // verify EVERY DXIL container loads cleanly, has zero NATIVE_16BIT_OPS, zero
+        // quadReadLaneAt, matching .interface (for pixel), and obeys LARP_RE_SLICE3=0 rollback.
+        let clean_out = repo.join("target").join("shader-replace-clean");
+        if clean_out.is_dir() {
+            let empty_base = std::env::temp_dir().join("larp_slice3_empty_base");
+            let _ = std::fs::create_dir_all(&empty_base);
+            let (with_clean, refused, clean_n, fast_n, _, _) =
+                read_with_layers(&empty_base, Some(&clean_out), None).expect("clean layer must load");
+            assert_eq!(refused, 0, "zero clean shaders should be refused");
+            assert_eq!(
+                clean_n,
+                discovered.len(),
+                "every clean shader in shaders/replace-clean must compile and load"
+            );
+            assert_eq!(fast_n, 0, "fast layer must remain off");
+            for (hash, stage) in &discovered {
+                let stage_static: &'static str = match stage.as_str() {
+                    "pixel" => "pixel",
+                    "compute" => "compute",
+                    "vertex" => "vertex",
+                    "mesh" => "mesh",
+                    other => panic!("unexpected stage {other}"),
+                };
+                let f = with_clean
+                    .get(&(hash.clone(), stage_static))
+                    .unwrap_or_else(|| panic!("{hash}.{stage}.dxil missing from clean layer"));
+                if stage_static == "pixel" {
+                    assert!(f.interface.as_ref().is_some_and(|i| i.keep_slot_views));
+                } else if matches!(
+                    hash.as_str(),
+                    "f22a76fcb967ee59" | "3592426e3e9142d8" | "b58eb3ca6ee46427" | "6d7fe7745ab9c6d8"
+                ) {
+                    assert!(!f.views.is_empty(), "{hash}.compute.views must be loaded");
+                }
+                // Verify SFI0 feature flags in DXBC container do NOT set NATIVE_16BIT_OPS (bit 23 = 0x80_0000).
+                let c = Container::parse(&f.bytes).expect("valid DXBC container");
+                if let Some(sfi0) = c.part(FourCC(*b"SFI0")) && sfi0.data.len() >= 8 {
+                    let flags = u64::from_le_bytes(sfi0.data[0..8].try_into().unwrap());
+                    assert_eq!(flags & (1u64 << 23), 0, "{hash}.{stage}.dxil must not set NATIVE_16BIT_OPS");
+                }
+                // Verify no QuadReadLaneAt intrinsic in DXIL payload.
+                assert!(
+                    !f.bytes.windows(b"quadReadLaneAt".len()).any(|w| w == b"quadReadLaneAt"),
+                    "{hash}.{stage}.dxil must not contain quadReadLaneAt"
+                );
+            }
+            // Verify LARP_RE_SLICE3=0 / LARP_SHADER_REPLACE_CLEAN=0 (clean_dir = None) yields 0 overrides.
+            let (without_clean, _, clean_n0, _, _, _) =
+                read_with_layers(&empty_base, None, None).expect("base layer must load");
+            assert_eq!(clean_n0, 0);
+            assert!(without_clean.is_empty());
+            let _ = std::fs::remove_dir_all(&empty_base);
+        }
     }
 }

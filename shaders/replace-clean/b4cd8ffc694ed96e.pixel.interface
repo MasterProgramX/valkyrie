@@ -1,0 +1,3 @@
+# b4cd8ffc694ed96e (replace-clean): 100% FP32 IEEE-strict SM 6.6 156-tap single-channel blur.
+user 11 view-heap-limit
+slot-views keep

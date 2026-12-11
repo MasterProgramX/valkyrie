@@ -3658,28 +3658,31 @@ impl State {
         }
         // Whether the device was there before the pass: a view that removes
         // it is named below.
+        #[cfg(feature = "diagnostics")]
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[cfg(feature = "diagnostics")]
         let mut alive = !slots.is_empty() && !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        for (n, &index) in slots.iter().enumerate() {
+        for (_n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
             #[cfg(feature = "diagnostics")]
-            let swept = (n >= named)
+            let swept = (_n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
-                    // Every 64 views while the device lives (a cheap query).
+                    // Every 64 views while the device lives (diagnostics only).
+                    #[cfg(feature = "diagnostics")]
                     if alive
-                        && n % 64 == 63
+                        && _n % 64 == 63
                         && let Some(why) = crate::descriptor::host::device_removed()
                     {
                         alive = false;
                         GONE.store(true, Ordering::Relaxed);
-                        let last: Vec<String> = slots[n - 63..=n]
+                        let last: Vec<String> = slots[_n - 63..=_n]
                             .iter()
                             .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
                             .map(|s| s.chars().take(200).collect())
@@ -5055,6 +5058,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let mut viewed: Vec<(u32, ResourceType)> = Vec::new();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5133,15 +5137,19 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
+            viewed.clear();
+            if !built.bytes.is_empty() {
+                for &k in &built.bytes {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+                    if (table_plan.every_slot || slot)
+                        && reads.has(k)
+                        && let Some(idx) = built.at.get(k as usize).and_then(|&v| usize::from(v).checked_sub(1))
+                        && let Some(&entry) = built.entries.get(idx)
+                    {
+                        viewed.push((k, entry_kind(entry)));
+                    }
+                }
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5161,26 +5169,26 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
                 if !twins.is_empty() {
+                    let kinds: Vec<Option<ResourceType>> = twins
+                        .iter()
+                        .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
+                        .collect();
                     crate::halves::add(crate::halves::N::Fresh, 1);
-                }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
-                    let Some(kind) = kind else {
-                        continue;
-                    };
-                    let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
-                    if let Some(w) = words.get_mut(start + *k as usize) {
-                        *w = word;
+                    for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                        let Some(kind) = kind else {
+                            continue;
+                        };
+                        let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                        if let Some(w) = words.get_mut(start + *k as usize) {
+                            *w = word;
+                        }
                     }
                 }
-                if table_plan.every_slot {
+                if table_plan.every_slot && !viewed.is_empty() {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in &viewed {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;

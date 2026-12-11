@@ -40,7 +40,7 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,8 @@ pub(crate) const VRAM_PRESSURE_PCT: u64 = 88;
 
 /// Non-local (shared RAM) spillover threshold (bytes) that also triggers VRAM
 /// pressure relief when local usage is already elevated (>= 75% of budget).
+/// Slice #10: restored to stable 512 MiB / 75% default (avoiding premature texture
+/// eviction churn seen at 256 MiB / 70%).
 const SHARED_SPILL_PRESSURE: u64 = 512 << 20;
 
 /// Returns `true` when local VRAM usage has reached or exceeded [`VRAM_PRESSURE_PCT`]
@@ -128,6 +130,282 @@ pub(crate) fn is_under_vram_pressure(f: &Figures) -> bool {
 pub(crate) fn under_vram_pressure() -> bool {
     let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     l.figures.is_some_and(|f| is_under_vram_pressure(&f))
+}
+
+/// Parses the Vertical Slice #2 master switch (`LARP_RE_SLICE2`) together with a granular
+/// switch (`LARP_DXGI_STREAM_FEEDBACK` or `LARP_GBUF_WRITEONCE`). Both default to enabled (`1`).
+pub(crate) fn parse_re_slice2_switch(master: Option<&str>, specific: Option<&str>) -> bool {
+    let enabled = |v: Option<&str>| {
+        !matches!(
+            v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    };
+    enabled(master) && enabled(specific)
+}
+
+/// Whether the DXGI -> streaming/mips hysteresis feedback loop is enabled
+/// (`LARP_RE_SLICE2` + `LARP_DXGI_STREAM_FEEDBACK`, default on).
+pub(crate) fn dxgi_stream_feedback_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_re_slice2_switch(
+            std::env::var("LARP_RE_SLICE2").ok().as_deref(),
+            std::env::var("LARP_DXGI_STREAM_FEEDBACK").ok().as_deref(),
+        );
+        tracing::info!(enabled = on, "LARP_DXGI_STREAM_FEEDBACK: DXGI hysteresis streaming pressure loop");
+        on
+    })
+}
+
+/// Title address of `g_mem_stream_pressure` (`u8`, e.g. RVA `0x098CC2A6`), registered at
+/// launch when the build table has it so DXGI pressure can signal RAGE's mip scheduler.
+static STREAM_PRESSURE_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the mapped address of `g_mem_stream_pressure` (`u8`) in the title image.
+pub fn register_stream_pressure(addr: usize) {
+    STREAM_PRESSURE_ADDR.store(addr, Relaxed);
+}
+
+/// Discrete DXGI VRAM pressure states with deadband hysteresis and cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum StreamPressureLevel {
+    Normal = 0,
+    Elevated = 1,
+    Critical = 2,
+}
+
+impl StreamPressureLevel {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Elevated,
+            2 => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Elevated => "elevated",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+// Hysteresis thresholds (separate enter/exit bands to prevent oscillation):
+// - Elevated enter: local >= 86% OR (shared >= 384 MiB AND local >= 78%)
+// - Elevated exit:  local <= 79% AND shared <= 192 MiB
+// - Critical enter: local >= 93% OR (shared >= 768 MiB AND local >= 84%)
+// - Critical exit:  local <= 85% AND shared <= 448 MiB
+const ELEVATED_ENTER_LOCAL_PCT: u64 = 86;
+const ELEVATED_ENTER_SHARED_BYTES: u64 = 384 << 20;
+const ELEVATED_ENTER_SHARED_LOCAL_PCT: u64 = 78;
+const ELEVATED_EXIT_LOCAL_PCT: u64 = 79;
+const ELEVATED_EXIT_SHARED_BYTES: u64 = 192 << 20;
+
+const CRITICAL_ENTER_LOCAL_PCT: u64 = 93;
+const CRITICAL_ENTER_SHARED_BYTES: u64 = 768 << 20;
+const CRITICAL_ENTER_SHARED_LOCAL_PCT: u64 = 84;
+const CRITICAL_EXIT_LOCAL_PCT: u64 = 85;
+const CRITICAL_EXIT_SHARED_BYTES: u64 = 448 << 20;
+
+/// Sustained frames / elapsed time required before escalating (filters 1-frame spikes).
+const ESCALATE_MIN_FRAMES: u64 = 15;
+const ESCALATE_MIN_MS: u64 = 500;
+/// Minimum cooldown (BOTH frames AND wall-clock time) before relaxing a pressure state.
+const RELAX_COOLDOWN_FRAMES: u64 = 90;
+const RELAX_COOLDOWN_MS: u64 = 3_000;
+
+/// Hysteresis state machine translating DXGI `Figures` into stable streaming pressure.
+#[derive(Debug, Clone)]
+pub(crate) struct DxgiStreamFeedback {
+    level: StreamPressureLevel,
+    last_transition_frame: u64,
+    last_transition_ms: u64,
+    pending_up_target: Option<StreamPressureLevel>,
+    pending_up_since_frame: u64,
+    pending_up_since_ms: u64,
+}
+
+impl DxgiStreamFeedback {
+    pub(crate) const fn new() -> Self {
+        Self {
+            level: StreamPressureLevel::Normal,
+            last_transition_frame: 0,
+            last_transition_ms: 0,
+            pending_up_target: None,
+            pending_up_since_frame: 0,
+            pending_up_since_ms: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn level(&self) -> StreamPressureLevel {
+        self.level
+    }
+
+    fn meets_elevated_enter(f: &Figures) -> bool {
+        if f.budget == 0 {
+            return false;
+        }
+        f.used.saturating_mul(100) >= f.budget.saturating_mul(ELEVATED_ENTER_LOCAL_PCT)
+            || (f.shared_used >= ELEVATED_ENTER_SHARED_BYTES
+                && f.used.saturating_mul(100) >= f.budget.saturating_mul(ELEVATED_ENTER_SHARED_LOCAL_PCT))
+    }
+
+    fn meets_elevated_exit(f: &Figures) -> bool {
+        if f.budget == 0 {
+            return true;
+        }
+        f.used.saturating_mul(100) <= f.budget.saturating_mul(ELEVATED_EXIT_LOCAL_PCT)
+            && f.shared_used <= ELEVATED_EXIT_SHARED_BYTES
+    }
+
+    fn meets_critical_enter(f: &Figures) -> bool {
+        if f.budget == 0 {
+            return false;
+        }
+        f.used.saturating_mul(100) >= f.budget.saturating_mul(CRITICAL_ENTER_LOCAL_PCT)
+            || (f.shared_used >= CRITICAL_ENTER_SHARED_BYTES
+                && f.used.saturating_mul(100) >= f.budget.saturating_mul(CRITICAL_ENTER_SHARED_LOCAL_PCT))
+    }
+
+    fn meets_critical_exit(f: &Figures) -> bool {
+        if f.budget == 0 {
+            return true;
+        }
+        f.used.saturating_mul(100) <= f.budget.saturating_mul(CRITICAL_EXIT_LOCAL_PCT)
+            && f.shared_used <= CRITICAL_EXIT_SHARED_BYTES
+    }
+
+    /// Evaluates `f` at `(frame, now_ms)` and returns `Some((old, new))` on a state change.
+    pub(crate) fn update(
+        &mut self,
+        f: &Figures,
+        frame: u64,
+        now_ms: u64,
+    ) -> Option<(StreamPressureLevel, StreamPressureLevel)> {
+        let want_up = if Self::meets_critical_enter(f) && self.level < StreamPressureLevel::Critical {
+            Some(StreamPressureLevel::Critical)
+        } else if Self::meets_elevated_enter(f) && self.level < StreamPressureLevel::Elevated {
+            Some(StreamPressureLevel::Elevated)
+        } else {
+            None
+        };
+
+        if let Some(target) = want_up {
+            match self.pending_up_target {
+                Some(prev) if prev <= target => {
+                    // Keep earliest escalation start time; upgrade target if pressure jumped to Critical.
+                    self.pending_up_target = Some(target);
+                    let frames_held = frame.saturating_sub(self.pending_up_since_frame);
+                    let ms_held = now_ms.saturating_sub(self.pending_up_since_ms);
+                    if frames_held >= ESCALATE_MIN_FRAMES || ms_held >= ESCALATE_MIN_MS {
+                        let old = self.level;
+                        self.level = target;
+                        self.last_transition_frame = frame;
+                        self.last_transition_ms = now_ms;
+                        self.pending_up_target = None;
+                        return Some((old, target));
+                    }
+                }
+                _ => {
+                    self.pending_up_target = Some(target);
+                    self.pending_up_since_frame = frame;
+                    self.pending_up_since_ms = now_ms;
+                }
+            }
+            return None;
+        }
+
+        // Not escalating: clear any transient spike timer.
+        self.pending_up_target = None;
+
+        // Check relaxation with strict deadband + minimum frame & wall-clock cooldown.
+        let frames_since = frame.saturating_sub(self.last_transition_frame);
+        let ms_since = now_ms.saturating_sub(self.last_transition_ms);
+        if frames_since < RELAX_COOLDOWN_FRAMES || ms_since < RELAX_COOLDOWN_MS {
+            return None;
+        }
+
+        let next_down = match self.level {
+            StreamPressureLevel::Critical if Self::meets_critical_exit(f) => Some(StreamPressureLevel::Elevated),
+            StreamPressureLevel::Elevated if Self::meets_elevated_exit(f) => Some(StreamPressureLevel::Normal),
+            _ => None,
+        };
+        if let Some(target) = next_down {
+            let old = self.level;
+            self.level = target;
+            self.last_transition_frame = frame;
+            self.last_transition_ms = now_ms;
+            return Some((old, target));
+        }
+        None
+    }
+}
+
+static STREAM_FEEDBACK: Mutex<DxgiStreamFeedback> = Mutex::new(DxgiStreamFeedback::new());
+static STREAM_FEEDBACK_LEVEL: AtomicU8 = AtomicU8::new(0);
+static FEEDBACK_EPOCH: OnceLock<Instant> = OnceLock::new();
+static DXGI_FEEDBACK_ELEVATED: AtomicU64 = AtomicU64::new(0);
+static DXGI_FEEDBACK_CRITICAL: AtomicU64 = AtomicU64::new(0);
+static DXGI_FEEDBACK_RELAXED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn stream_feedback_level() -> StreamPressureLevel {
+    if !dxgi_stream_feedback_enabled() {
+        return StreamPressureLevel::Normal;
+    }
+    StreamPressureLevel::from_u8(STREAM_FEEDBACK_LEVEL.load(Relaxed))
+}
+
+fn apply_stream_pressure_flag(level: StreamPressureLevel) {
+    let addr = STREAM_PRESSURE_ADDR.load(Relaxed);
+    if addr == 0 {
+        return;
+    }
+    let val = u8::from(level != StreamPressureLevel::Normal);
+    // SAFETY: `addr` was registered from the build-verified `mip_counts.pressure` RVA
+    // (`g_mem_stream_pressure`, u8) inside the mapped title image.
+    unsafe { (addr as *mut u8).write_volatile(val) };
+}
+
+fn step_dxgi_stream_feedback(f: &Figures, frame: u64) {
+    if !dxgi_stream_feedback_enabled() {
+        return;
+    }
+    let now_ms = FEEDBACK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let transition = {
+        let mut fb = STREAM_FEEDBACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fb.update(f, frame, now_ms)
+    };
+    if let Some((old, new)) = transition {
+        STREAM_FEEDBACK_LEVEL.store(new as u8, Relaxed);
+        apply_stream_pressure_flag(new);
+        match new {
+            StreamPressureLevel::Elevated if old < new => {
+                DXGI_FEEDBACK_ELEVATED.fetch_add(1, Relaxed);
+            }
+            StreamPressureLevel::Critical => {
+                DXGI_FEEDBACK_CRITICAL.fetch_add(1, Relaxed);
+            }
+            _ if new < old => {
+                DXGI_FEEDBACK_RELAXED.fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
+        tracing::info!(
+            from = old.name(),
+            to = new.name(),
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            shared_mb = f.shared_used >> 20,
+            title_flag = STREAM_PRESSURE_ADDR.load(Relaxed) != 0,
+            "LARP_DXGI_STREAM_FEEDBACK: VRAM pressure state transition"
+        );
+    }
 }
 
 /// The budget the launch asked for, in bytes; 0: the system's.
@@ -225,7 +503,10 @@ fn look() -> (Option<Figures>, u64) {
     let pressure = vram_opt_enabled() && l.figures.is_some_and(|f| is_under_vram_pressure(&f));
     let out = (l.figures, l.heaps);
     drop(l);
-    if pressure {
+    if let Some(ref f) = out.0 {
+        step_dxgi_stream_feedback(f, frame);
+    }
+    if pressure || stream_feedback_level() != StreamPressureLevel::Normal {
         let freed = crate::heaps::trim_empty_heaps(true);
         if freed > 0 {
             tracing::debug!(freed_mb = freed >> 20, "LARP_VRAM_OPT: released empty card heaps under VRAM pressure");
@@ -335,8 +616,19 @@ pub(crate) fn trim_asked(f: &Figures) -> u64 {
             (false, false) => None,
         }
     };
+    let feedback_asked = match stream_feedback_level() {
+        StreamPressureLevel::Normal => 0,
+        StreamPressureLevel::Elevated => {
+            let ceil = f.budget * 82 / 100;
+            f.used.saturating_sub(ceil).saturating_add(f.shared_used / 2)
+        }
+        StreamPressureLevel::Critical => {
+            let ceil = f.budget * 74 / 100;
+            f.used.saturating_sub(ceil).saturating_add(f.shared_used)
+        }
+    };
     let Some(pct) = pct else {
-        return target_asked;
+        return target_asked.max(feedback_asked);
     };
     static LOGGED_DYNAMIC: std::sync::Once = std::sync::Once::new();
     if asked_trim_pct().is_none() {
@@ -350,7 +642,7 @@ pub(crate) fn trim_asked(f: &Figures) -> u64 {
         });
     }
     let early_ceil = f.budget * pct / 100;
-    target_asked.max(f.used.saturating_sub(early_ceil))
+    target_asked.max(f.used.saturating_sub(early_ceil)).max(feedback_asked)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -361,7 +653,9 @@ pub(crate) fn trim_asked(f: &Figures) -> u64 {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    if vram_opt_enabled() && is_under_vram_pressure(&f) {
+    if (vram_opt_enabled() && is_under_vram_pressure(&f))
+        || stream_feedback_level() == StreamPressureLevel::Critical
+    {
         return false;
     }
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
@@ -454,11 +748,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let (wo_count, wo_bytes) = crate::wcheap::writeonce_stats();
+    let fb_level = stream_feedback_level().name();
+    let fb_elev = DXGI_FEEDBACK_ELEVATED.load(Relaxed);
+    let fb_crit = DXGI_FEEDBACK_CRITICAL.load(Relaxed);
+    let fb_relax = DXGI_FEEDBACK_RELAXED.load(Relaxed);
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; slice2: dxgi_feedback={fb_level} (elev={fb_elev}, crit={fb_crit}, \
+         relax={fb_relax}), gbuf_writeonce={wo_count} ({} MB)",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -473,6 +773,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        mb(wo_bytes),
     )
 }
 
@@ -495,5 +796,75 @@ mod tests {
         assert!(!is_under_vram_pressure(&low_local_shared));
         let zero = Figures { budget: 0, system: 0, used: 1024, shared_used: 0 };
         assert!(!is_under_vram_pressure(&zero));
+    }
+
+    #[test]
+    fn re_slice2_switch_parsing() {
+        assert!(parse_re_slice2_switch(None, None));
+        assert!(parse_re_slice2_switch(Some("1"), None));
+        assert!(!parse_re_slice2_switch(Some("0"), None));
+        assert!(!parse_re_slice2_switch(Some("off"), Some("1")));
+        assert!(!parse_re_slice2_switch(Some("1"), Some("0")));
+        assert!(!parse_re_slice2_switch(None, Some("false")));
+    }
+
+    #[test]
+    fn dxgi_stream_feedback_hysteresis_deadband_and_cooldown() {
+        let budget = 8000u64 << 20;
+        let fig = |pct: u64, shared_mb: u64| Figures {
+            budget,
+            system: budget,
+            used: budget * pct / 100,
+            shared_used: shared_mb << 20,
+        };
+        let mut fb = DxgiStreamFeedback::new();
+        assert_eq!(fb.level(), StreamPressureLevel::Normal);
+
+        // 1) Transient 1-frame spike must NOT escalate.
+        assert_eq!(fb.update(&fig(90, 0), 1, 100), None);
+        assert_eq!(fb.level(), StreamPressureLevel::Normal);
+        // Drops back next frame -> pending timer resets.
+        assert_eq!(fb.update(&fig(70, 0), 2, 133), None);
+
+        // 2) Sustained Elevated pressure (>= 15 frames) escalates Normal -> Elevated.
+        assert_eq!(fb.update(&fig(87, 0), 10, 1_000), None);
+        assert_eq!(fb.update(&fig(87, 0), 24, 1_400), None);
+        assert_eq!(
+            fb.update(&fig(87, 0), 25, 1_450),
+            Some((StreamPressureLevel::Normal, StreamPressureLevel::Elevated))
+        );
+        assert_eq!(fb.level(), StreamPressureLevel::Elevated);
+
+        // 3) Deadband check: 82% local (between 79% exit and 86% enter) must stay Elevated even after cooldown.
+        assert_eq!(fb.update(&fig(82, 100), 200, 10_000), None);
+        assert_eq!(fb.level(), StreamPressureLevel::Elevated);
+
+        // 4) Sustained shared-RAM spillover (800 MiB at 85% local) escalates Elevated -> Critical.
+        assert_eq!(fb.update(&fig(85, 800), 210, 10_300), None);
+        assert_eq!(
+            fb.update(&fig(85, 800), 225, 10_900),
+            Some((StreamPressureLevel::Elevated, StreamPressureLevel::Critical))
+        );
+        assert_eq!(fb.level(), StreamPressureLevel::Critical);
+
+        // 5) Cooldown check: even if usage drops to 70% / 0 shared immediately, relaxation is blocked
+        //    until BOTH >= 90 frames AND >= 3000 ms have elapsed since frame 225 / 10_900 ms.
+        assert_eq!(fb.update(&fig(70, 0), 280, 12_000), None); // too early (frames & ms)
+        assert_eq!(fb.update(&fig(70, 0), 320, 13_000), None); // frames ok, ms < 3000
+        assert_eq!(fb.update(&fig(70, 0), 300, 14_500), None); // ms ok, frames < 90
+        // Once both cooldowns pass -> Critical relaxes one step to Elevated.
+        assert_eq!(
+            fb.update(&fig(70, 0), 315, 14_500),
+            Some((StreamPressureLevel::Critical, StreamPressureLevel::Elevated))
+        );
+        assert_eq!(fb.level(), StreamPressureLevel::Elevated);
+
+        // 6) Second cooldown passes -> Elevated relaxes to Normal.
+        assert_eq!(fb.update(&fig(70, 0), 400, 18_000), None); // 85 frames < 90
+        assert_eq!(
+            fb.update(&fig(70, 0), 405, 18_000),
+            Some((StreamPressureLevel::Elevated, StreamPressureLevel::Normal))
+        );
+        assert_eq!(fb.level(), StreamPressureLevel::Normal);
     }
 }

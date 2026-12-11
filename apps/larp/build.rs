@@ -88,10 +88,13 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, enable_16bit: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, enable_16bit: bool, ieee_strict: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut cmd = Command::new(dxc);
     cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    if ieee_strict {
+        cmd.arg("-Gis");
+    }
     if enable_16bit {
         cmd.arg("-enable-16bit-types");
     }
@@ -112,6 +115,7 @@ fn compile_folder(
     out: &Path,
     include: Option<SystemTime>,
     enable_16bit: bool,
+    ieee_strict: bool,
     compiler: &mut Option<PathBuf>,
     failed: &mut Vec<String>,
 ) {
@@ -148,7 +152,7 @@ fn compile_folder(
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, enable_16bit) {
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, enable_16bit, ieee_strict) {
             failed.push(e);
         }
     }
@@ -162,17 +166,23 @@ fn replacements() {
     let out = target.join("shader-replace");
     let fast_sources = shaders.join("replace-fast");
     let fast_out = target.join("shader-replace-fast");
+    let clean_sources = shaders.join("replace-clean");
+    let clean_out = target.join("shader-replace-clean");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-changed={}", fast_out.display());
+    println!("cargo:rerun-if-changed={}", clean_out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
-    compile_folder(&sources, &out, include, false, &mut compiler, &mut failed);
+    compile_folder(&sources, &out, include, false, false, &mut compiler, &mut failed);
+    if clean_sources.is_dir() {
+        compile_folder(&clean_sources, &clean_out, include, false, true, &mut compiler, &mut failed);
+    }
     if fast_sources.is_dir() {
-        compile_folder(&fast_sources, &fast_out, include, true, &mut compiler, &mut failed);
+        compile_folder(&fast_sources, &fast_out, include, true, false, &mut compiler, &mut failed);
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

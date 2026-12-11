@@ -257,8 +257,16 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        let title_kind = queue(this).kind;
+        let host_queue = crate::queues::for_kind(title_kind);
+        crate::coalesce::submit_or_buffer(host, this as usize, title_kind, host_queue, taken, order, [0; 2]);
+        // If cut lists (memory value waits) follow in this same submission,
+        // flush the prefix immediately before enqueuing the waited parts.
+        if first < lists.len() {
+            crate::coalesce::flush(crate::coalesce::FlushReason::ValueWait);
+        }
     } else if first > 0 {
+        crate::coalesce::flush(crate::coalesce::FlushReason::Disabled);
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -276,6 +284,7 @@ fn submit_cut(this: This, lists: &[This]) {
     // the present runs what the queues still hold before it shows anything.
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
+        crate::coalesce::flush(crate::coalesce::FlushReason::ValueWait);
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -386,7 +395,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -415,6 +424,82 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
+                            // Preserve strict submission order: flush any buffered
+                            // inter-phase batch before running held parts.
+                            crate::coalesce::flush(crate::coalesce::FlushReason::ValueWait);
+                            let mut merged_runs: u64 = 1;
+                            if crate::coalesce::enabled() {
+                                // Vertical Slice #4: greedily coalesce contiguous ready
+                                // `Held::Run` parts on this same queue across already-met
+                                // waits, stopping immediately at any `Held::Signal`, unmet
+                                // fence/value wait, setup sync barrier, `ends_at_write`, or
+                                // `MAX_COALESCED_LISTS` cap.
+                                let mut cur_traits = crate::coalesce::SubmissionTraits::of_detached(&lists);
+                                while !cur_traits.has_writes_or_queries
+                                    && !cur_traits.has_readback
+                                    && lists.len() < crate::coalesce::MAX_COALESCED_LISTS
+                                    && merged_runs < crate::coalesce::MAX_COALESCED_BATCHES as u64
+                                {
+                                    // Peek past any already-met Wait/Value gates without
+                                    // consuming them unless a mergeable Run follows.
+                                    let mut skip = 0usize;
+                                    let mut extra_after = [0u64; 2];
+                                    let mut can_merge = false;
+                                    while let Some(item) = held.get(skip) {
+                                        match item {
+                                            Held::Wait(fence, value) => {
+                                                if !all && crate::fence::value(*fence as This) < *value {
+                                                    break;
+                                                }
+                                                skip += 1;
+                                            }
+                                            Held::Value(wait) => {
+                                                match value_met(wait) {
+                                                    None if !all => break,
+                                                    Some(a) => {
+                                                        extra_after[0] = extra_after[0].max(a[0]);
+                                                        extra_after[1] = extra_after[1].max(a[1]);
+                                                        skip += 1;
+                                                    }
+                                                    None => skip += 1,
+                                                }
+                                            }
+                                            Held::Run(next_lists, _, _) => {
+                                                let next_traits =
+                                                    crate::coalesce::SubmissionTraits::of_detached(next_lists);
+                                                if !next_traits.has_sync_barrier
+                                                    && lists.len() + next_lists.len()
+                                                        <= crate::coalesce::MAX_COALESCED_LISTS
+                                                {
+                                                    can_merge = true;
+                                                }
+                                                break;
+                                            }
+                                            // Never cross a fence Signal boundary!
+                                            Held::Signal(..) => break,
+                                        }
+                                    }
+                                    if !can_merge {
+                                        break;
+                                    }
+                                    // Consume the already-met gates and the next Held::Run.
+                                    for _ in 0..skip {
+                                        let _ = held.remove(0);
+                                    }
+                                    if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                        let next_traits =
+                                            crate::coalesce::SubmissionTraits::of_detached(&next_lists);
+                                        let base = lists.len();
+                                        lists.extend(next_lists);
+                                        order.extend(next_order.into_iter().map(|i| i + base));
+                                        after[0] = after[0].max(extra_after[0]).max(next_after[0]);
+                                        after[1] = after[1].max(extra_after[1]).max(next_after[1]);
+                                        merged_runs += 1;
+                                        cur_traits = cur_traits.merge(next_traits);
+                                    }
+                                }
+                            }
+                            crate::coalesce::record_held_submission(merged_runs);
                             // Not waited for: the host keeps the lists
                             // until they are settled.
                             // SAFETY: a live queue, as above.
@@ -452,6 +537,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        crate::coalesce::flush(crate::coalesce::FlushReason::Signal);
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -613,6 +699,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// neither.
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_held::<Queue, _>(this, || {
+        crate::coalesce::flush(crate::coalesce::FlushReason::QueueRelease);
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
@@ -668,6 +755,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
+        crate::coalesce::flush(crate::coalesce::FlushReason::QueueSwitch);
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -722,6 +810,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    crate::coalesce::flush(crate::coalesce::FlushReason::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
@@ -748,6 +837,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    crate::coalesce::flush(crate::coalesce::FlushReason::Wait);
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -919,6 +1009,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::coalesce::flush(crate::coalesce::FlushReason::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

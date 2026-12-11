@@ -1,0 +1,4 @@
+# 6539386abadf88c7 (replace-clean): 100% FP32 IEEE-strict SM 6.6 Top #1 G-Buffer PS.
+user 11 heap-view-slot
+user 15 view-heap-limit
+slot-views keep

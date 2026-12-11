@@ -232,7 +232,7 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
+static FEED: parking_lot::Mutex<Feed> = parking_lot::Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
@@ -263,8 +263,8 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+fn feed() -> parking_lot::MutexGuard<'static, Feed> {
+    FEED.lock()
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
@@ -283,6 +283,63 @@ pub(crate) fn coalesce_enabled() -> bool {
             .unwrap_or(true)
     })
 }
+
+/// Default maximum gap in bytes bridged when coalescing adjacent fed-heap copies
+/// (`LARP_HEAPFEED_GAP_BYTES=64`; set `=0` for strict 0-byte contiguous rollback).
+/// Slice #10: restored stable 64 B default (overridable up to 4096 B).
+pub(crate) const DEFAULT_GAP_BYTES: u64 = 64;
+const MAX_GAP_BYTES: u64 = 4096;
+
+/// Parses `LARP_HEAPFEED_GAP_BYTES` (default `64`, `0`/`false`/`off`/`no` = `0` rollback,
+/// clamped to `0..=4096`).
+pub(crate) fn parse_gap_bytes(env: Option<&str>) -> u64 {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => DEFAULT_GAP_BYTES,
+        Some("0" | "false" | "off" | "no") => 0,
+        Some(s) => s.parse::<u64>().unwrap_or(DEFAULT_GAP_BYTES).min(MAX_GAP_BYTES),
+    }
+}
+
+/// Maximum gap in bytes bridged between consecutive fed graphics heap uploads.
+pub(crate) fn gap_bytes() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let g = parse_gap_bytes(std::env::var("LARP_HEAPFEED_GAP_BYTES").ok().as_deref());
+        tracing::info!(
+            gap_bytes = g,
+            coalesce = coalesce_enabled(),
+            "LARP_HEAPFEED_GAP_BYTES: fed graphics heap small-gap copy coalescing"
+        );
+        g
+    })
+}
+
+/// Pure, checked coalescing planner: given the previous queued span
+/// `[last_at, last_at + last_len)` and an incoming span `[rel_at, rel_at + len)`
+/// inside the same contiguous fed graphics heap, returns `Some((gap, total_add))`
+/// when `0 <= gap <= max_gap` (where `total_add = gap + len`).
+#[inline]
+pub(crate) fn coalesce_gap_plan(
+    last_at: u64,
+    last_len: u64,
+    rel_at: u64,
+    len: u64,
+    max_gap: u64,
+) -> Option<(u64, u64)> {
+    let last_end = last_at.checked_add(last_len)?;
+    if rel_at < last_end {
+        return None;
+    }
+    let gap = rel_at - last_end;
+    if gap > max_gap {
+        return None;
+    }
+    let add = gap.checked_add(len)?;
+    Some((gap, add))
+}
+
+/// Per-report coalescing counters: `[exact_0b_merges, gap_merges, gap_bytes_bridged]`.
+static GAP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -340,21 +397,36 @@ impl Feed {
         let rel_at = (from - start) as u64;
         if coalesce_enabled()
             && let Some(last) = self.queued.last_mut()
-            && last.at + last.len == rel_at
-            && let Some(data) = self.staging.try_extend_last(last.arena, last.offset, last.len, len)
+            && let Some((gap, add)) = coalesce_gap_plan(last.at, last.len, rel_at, len, gap_bytes())
+            && let Some(bridge_from) = from.checked_sub(gap as usize)
+            && bridge_from >= start
+            && let Some(data) = self.staging.try_extend_last(last.arena, last.offset, last.len, add)
         {
+            let bridge_bytes = add as usize;
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
-                let beside = &mut model[from - start..to - start];
-                take(from, beside.as_mut_ptr(), to - from);
-                // SAFETY: `data` is mapped upload memory of `to - from` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-                last.len += len;
+                let beside = &mut model[bridge_from - start..to - start];
+                take(bridge_from, beside.as_mut_ptr(), bridge_bytes);
+                // SAFETY: `data` is mapped upload memory of `bridge_bytes` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, bridge_bytes) };
+                last.len += add;
+                if gap == 0 {
+                    GAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    GAP_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    GAP_STATS[2].fetch_add(gap, Ordering::Relaxed);
+                }
                 QUEUED.store(true, Ordering::Release);
                 return Ok(());
             }
-            take(from, data, to - from);
-            last.len += len;
+            take(bridge_from, data, bridge_bytes);
+            last.len += add;
+            if gap == 0 {
+                GAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+            } else {
+                GAP_STATS[1].fetch_add(1, Ordering::Relaxed);
+                GAP_STATS[2].fetch_add(gap, Ordering::Relaxed);
+            }
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
@@ -530,6 +602,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -542,23 +615,44 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // Fast path: O(log N) check with zero heap allocation when [from, to)
+            // does not overlap any range in `cards_own` (sorted and disjoint).
+            let overlap_idx = feed.cards_own.partition_point(|&(_, b)| b <= from);
+            let no_overlap = feed.cards_own.get(overlap_idx).is_none_or(|&(a, _)| a >= to);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            if no_overlap {
+                match feed.queue(start, from, to, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, kept as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let pieces = outside(from, to, &feed.cards_own[overlap_idx..]);
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -573,6 +667,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1557,6 +1652,18 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    let exact_m = GAP_STATS[0].swap(0, Ordering::Relaxed);
+    let gap_m = GAP_STATS[1].swap(0, Ordering::Relaxed);
+    let gap_b = GAP_STATS[2].swap(0, Ordering::Relaxed);
+    if exact_m > 0 || gap_m > 0 {
+        tracing::debug!(
+            "  fed graphics heap coalescing (LARP_HEAPFEED_GAP_BYTES={}): {:.1} exact-0B + {:.1} gap-bridged merges/frame ({:.1} KB gap bytes/frame)",
+            gap_bytes(),
+            exact_m as f64 / frames,
+            gap_m as f64 / frames,
+            gap_b as f64 / 1024.0 / frames,
+        );
+    }
     lie_line(frames);
 }
 
@@ -1672,5 +1779,46 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_gap_bytes_defaults_and_rollback() {
+        assert_eq!(parse_gap_bytes(None), DEFAULT_GAP_BYTES);
+        assert_eq!(parse_gap_bytes(Some("")), DEFAULT_GAP_BYTES);
+        assert_eq!(parse_gap_bytes(Some("0")), 0);
+        assert_eq!(parse_gap_bytes(Some("false")), 0);
+        assert_eq!(parse_gap_bytes(Some("off")), 0);
+        assert_eq!(parse_gap_bytes(Some("no")), 0);
+        assert_eq!(parse_gap_bytes(Some("64")), 64);
+        assert_eq!(parse_gap_bytes(Some("256")), 256);
+        assert_eq!(parse_gap_bytes(Some("99999")), MAX_GAP_BYTES);
+        assert_eq!(parse_gap_bytes(Some("invalid")), DEFAULT_GAP_BYTES);
+    }
+
+    #[test]
+    fn coalesce_gap_plan_bridges_up_to_64b_and_respects_zero_rollback_and_bounds() {
+        // Exact 0-byte contiguous merge works with both max_gap=0 and max_gap=64.
+        assert_eq!(coalesce_gap_plan(100, 32, 132, 48, 0), Some((0, 48)));
+        assert_eq!(coalesce_gap_plan(100, 32, 132, 48, 64), Some((0, 48)));
+
+        // Small gap (<= 2048 B) bridges when max_gap=2048, rejected when max_gap=0 (rollback).
+        assert_eq!(coalesce_gap_plan(100, 32, 148, 64, 2048), Some((16, 80)));
+        assert_eq!(coalesce_gap_plan(100, 32, 132 + 2048, 64, 2048), Some((2048, 2112)));
+        assert_eq!(coalesce_gap_plan(100, 32, 148, 64, 0), None);
+
+        // Gap > 2048 B rejected.
+        assert_eq!(coalesce_gap_plan(100, 32, 132 + 2049, 64, 2048), None);
+
+        // Out-of-order / overlapping ranges never merged backward.
+        assert_eq!(coalesce_gap_plan(100, 32, 120, 64, 64), None);
+        assert_eq!(coalesce_gap_plan(100, 32, 80, 16, 64), None);
+
+        // Overflow safety.
+        assert_eq!(coalesce_gap_plan(u64::MAX - 10, 20, u64::MAX, 1, 64), None);
     }
 }

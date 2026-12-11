@@ -153,6 +153,106 @@ pub fn object_rings_making(entering: bool) {
     OBJECT_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
+/// Whether Vertical Slice #2 `gbuf_create_resource` borrowed write-once promotion is enabled
+/// (`LARP_RE_SLICE2` + `LARP_GBUF_WRITEONCE`, default on).
+pub(crate) fn gbuf_writeonce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = crate::cardmem::parse_re_slice2_switch(
+            std::env::var("LARP_RE_SLICE2").ok().as_deref(),
+            std::env::var("LARP_GBUF_WRITEONCE").ok().as_deref(),
+        );
+        tracing::info!(enabled = on, "LARP_GBUF_WRITEONCE: borrowed write-once buffer promotion");
+        on
+    })
+}
+
+static WRITEONCE_PROMOTED: AtomicU64 = AtomicU64::new(0);
+static WRITEONCE_PROMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic counters for Vertical Slice #2 `gbuf_create_resource` write-once promotion:
+/// `(promoted_count, promoted_bytes)`.
+pub(crate) fn writeonce_stats() -> (u64, u64) {
+    (WRITEONCE_PROMOTED.load(Relaxed), WRITEONCE_PROMOTED_BYTES.load(Relaxed))
+}
+
+/// Classification outcome for Vertical Slice #2 borrowed write-once buffer promotion in
+/// `gbuf_create_resource` (`0x0006DC20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOnceDecision {
+    /// Safe to promote to `bufobj::Object` (`Registered::Uploaded`, outside `watch` and
+    /// `before` snapshots; still tracks `tex_unlock` and `bufobj::Leave` for 100% safety).
+    Promote(crate::bufobj::Heap),
+    /// Disabled by `LARP_RE_SLICE2=0` or `LARP_GBUF_WRITEONCE=0`.
+    Disabled,
+    /// `gbuf_release` hook is not installed; cannot safely track borrowed release.
+    NoReleaseHook,
+    /// Creation allocates its own memory (already handled by `bufobj` allocated path).
+    Allocated,
+    /// Ring buffer member (CPU-written dynamically every frame).
+    Ring,
+    /// Texture resource (`mem_flags & 0x1F80 == 0x980`).
+    Texture,
+    /// Zero-length buffer.
+    Empty,
+    /// Has GPU-write bind (`0x80`, `0x104`, `0x108`).
+    GpuWrite,
+    /// Marked CPU readback (`(mem_flags >> 3) & 2 != 0`).
+    Readback,
+    /// Memory lies outside the WC and Coherent heaps.
+    OutsideHeaps,
+    /// Overlaps an already-registered buffer or object (alias).
+    Aliased,
+}
+
+/// Pure, unit-testable immutability classifier for borrowed buffers registered inside
+/// `gbuf_create_resource` (`0x0006DC20`). Any doubtful subclass falls back to normal
+/// `Mirrored` tracking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_write_once(
+    enabled: bool,
+    borrowed_releases: bool,
+    allocates: bool,
+    ring: bool,
+    bind: u16,
+    mem_flags: u16,
+    len: usize,
+    heap: Option<crate::bufobj::Heap>,
+    overlaps_existing: bool,
+) -> WriteOnceDecision {
+    if !enabled {
+        return WriteOnceDecision::Disabled;
+    }
+    if !borrowed_releases {
+        return WriteOnceDecision::NoReleaseHook;
+    }
+    if allocates {
+        return WriteOnceDecision::Allocated;
+    }
+    if ring {
+        return WriteOnceDecision::Ring;
+    }
+    if mem_flags & 0x1F80 == 0x980 {
+        return WriteOnceDecision::Texture;
+    }
+    if len == 0 {
+        return WriteOnceDecision::Empty;
+    }
+    if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
+        return WriteOnceDecision::GpuWrite;
+    }
+    if (mem_flags >> 3) & 2 != 0 {
+        return WriteOnceDecision::Readback;
+    }
+    let Some(heap) = heap else {
+        return WriteOnceDecision::OutsideHeaps;
+    };
+    if overlaps_existing {
+        return WriteOnceDecision::Aliased;
+    }
+    WriteOnceDecision::Promote(heap)
+}
+
 /// The bind flags the take is for: unordered access, or a copy destination.
 fn take_bind(bind: u16) -> bool {
     bind & 0x80 != 0 || bind == 0x104 || bind == 0x108
@@ -267,6 +367,33 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
         decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
+    } else if !c.allocates {
+        let heap = if crate::regions::in_wc_heap(start, len) {
+            Some(crate::bufobj::Heap::WcHeap)
+        } else if crate::regions::in_coherent(start, len) {
+            Some(crate::bufobj::Heap::Coherent)
+        } else {
+            None
+        };
+        let overlaps = heap.is_some()
+            && (crate::shadow::meets_registered(start, len) || crate::bufobj::meets(start, len));
+        match classify_write_once(
+            gbuf_writeonce_enabled(),
+            BORROWED_RELEASES.load(Relaxed),
+            c.allocates,
+            c.ring,
+            class_bind(&c),
+            c.mem_flags,
+            len,
+            heap,
+            overlaps,
+        ) {
+            WriteOnceDecision::Promote(heap) => {
+                c.decided = Some(Ok(heap));
+                Some(crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, true))
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -332,7 +459,15 @@ fn object_created(resource: &Resource) -> bool {
         crate::bufobj::seen::seen(resource.memory, resource.len, false, verdict, object.as_deref());
     }
     let stale = match &object {
-        Some(object) => crate::bufobj::created(object),
+        Some(object) => {
+            // Slice #8: also account for allocated write-once (`initial_data && !ring`)
+            // buffer objects promoted into `bufobj` outside watch/before snapshots.
+            if gbuf_writeonce_enabled() && c.allocates && c.initial_data && !c.ring {
+                WRITEONCE_PROMOTED.fetch_add(1, Relaxed);
+                WRITEONCE_PROMOTED_BYTES.fetch_add(object.len as u64, Relaxed);
+            }
+            crate::bufobj::created(object)
+        }
         None => crate::bufobj::allocated_over(resource.memory, resource.len),
     };
     for gone in stale {
@@ -411,6 +546,35 @@ pub fn created_borrowed(resource: Resource) {
         return;
     }
     let Some(c) = CREATING.with(Cell::get) else { return };
+    // Vertical Slice #2: if `registering()` already promoted this borrowed API buffer
+    // as a `write-once` `bufobj::Object` (`by_api = true, borrowed = true`), finalize its
+    // registration here instead of rejecting it with `Out::Api`.
+    if let Some(promoted) = OBJECT.with(|o| o.borrow_mut().take()) {
+        if promoted.start == start && crate::bufobj::created_borrowed(&promoted) {
+            let n = WRITEONCE_PROMOTED.fetch_add(1, Relaxed) + 1;
+            let total_bytes = WRITEONCE_PROMOTED_BYTES.fetch_add(len as u64, Relaxed) + len as u64;
+            if n == 1 {
+                tracing::info!(
+                    first_len = len,
+                    bind = format_args!("{:#x}", c.bind),
+                    mem_flags = format_args!("{:#x}", c.mem_flags),
+                    "LARP_GBUF_WRITEONCE: promoted borrowed API buffer outside watch/before snapshots"
+                );
+            } else if n.is_multiple_of(512) {
+                tracing::debug!(
+                    promoted = n,
+                    promoted_mb = total_bytes >> 20,
+                    "LARP_GBUF_WRITEONCE: borrowed write-once promotion milestone"
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(Ok(heap)) = c.decided {
+                crate::bufobj::seen::seen(start, len, true, crate::bufobj::seen::Verdict::Registered(heap), Some(&promoted));
+            }
+            return;
+        }
+        crate::shadow::let_go_object(&promoted);
+    }
     let decided = if c.registered.is_some() {
         Err(Out::Api)
     } else {
@@ -425,6 +589,10 @@ pub fn created_borrowed(resource: Resource) {
     let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true));
     let decided = match &object {
         Some(object) if crate::bufobj::created_borrowed(object) => {
+            if gbuf_writeonce_enabled() {
+                WRITEONCE_PROMOTED.fetch_add(1, Relaxed);
+                WRITEONCE_PROMOTED_BYTES.fetch_add(len as u64, Relaxed);
+            }
             crate::shadow::register_object(object.clone());
             decided
         }
@@ -1560,6 +1728,77 @@ pub(crate) mod check {
             CHECK_BYTES.swap(0, Relaxed) as f64 / 1e6 / frames,
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WriteOnceDecision, classify_write_once};
+    use crate::bufobj::Heap;
+
+    #[test]
+    fn classify_write_once_enforces_strict_immutability_guards() {
+        // Clean borrowed non-ring VB/IB/CB in WC or Coherent heap -> Promote.
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x01, 0x00, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Promote(Heap::WcHeap)
+        );
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x02, 0x02, 8192, Some(Heap::Coherent), false),
+            WriteOnceDecision::Promote(Heap::Coherent)
+        );
+        // Escape switch off -> Disabled.
+        assert_eq!(
+            classify_write_once(false, true, false, false, 0x01, 0x00, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Disabled
+        );
+        // No gbuf_release hook -> NoReleaseHook.
+        assert_eq!(
+            classify_write_once(true, false, false, false, 0x01, 0x00, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::NoReleaseHook
+        );
+        // Allocated buffers are handled by the allocated bufobj path -> Allocated.
+        assert_eq!(
+            classify_write_once(true, true, true, false, 0x01, 0x00, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Allocated
+        );
+        // Ring buffers are dynamically CPU-written -> Ring.
+        assert_eq!(
+            classify_write_once(true, true, false, true, 0x04, 0x00, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Ring
+        );
+        // Textures (`mem_flags & 0x1F80 == 0x980`) -> Texture.
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x00, 0x0980, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Texture
+        );
+        // Zero-length -> Empty.
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x01, 0x00, 0, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Empty
+        );
+        // GPU-write binds (UAV 0x80, CopyDest 0x104 / 0x108) -> GpuWrite.
+        for &bind in &[0x80u16, 0x81, 0x104, 0x108] {
+            assert_eq!(
+                classify_write_once(true, true, false, false, bind, 0x00, 4096, Some(Heap::WcHeap), false),
+                WriteOnceDecision::GpuWrite
+            );
+        }
+        // CPU readback mark (`(mem_flags >> 3) & 2 != 0`, bit 4 = 0x10) -> Readback.
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x01, 0x10, 4096, Some(Heap::WcHeap), false),
+            WriteOnceDecision::Readback
+        );
+        // Memory outside WC/Coherent heaps -> OutsideHeaps.
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x01, 0x00, 4096, None, false),
+            WriteOnceDecision::OutsideHeaps
+        );
+        // Alias over existing registered buffer -> Aliased.
+        assert_eq!(
+            classify_write_once(true, true, false, false, 0x01, 0x00, 4096, Some(Heap::WcHeap), true),
+            WriteOnceDecision::Aliased
         );
     }
 }

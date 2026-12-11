@@ -751,6 +751,7 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    crate::dxcache_trim::trim_post_pso_compile();
     result
 }
 
@@ -844,7 +845,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
@@ -880,9 +881,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
+        Some(held) => held,
+        None => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
@@ -891,7 +891,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            GLOBAL_TABLE_LOCK.lock()
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -1668,6 +1668,20 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
     }
+}
+
+/// Registers the build-verified `g_mem_stream_pressure` (`0x098CC2A6`) global with
+/// `larp_hle::cardmem` so Vertical Slice #2's DXGI hysteresis loop can signal RAGE's
+/// mip-streaming scheduler in both Release and diagnostics builds.
+pub fn dxgi_stream_feedback(blake3_hex: &str, base: usize) {
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        return;
+    };
+    larp_hle::cardmem::register_stream_pressure(base + m.pressure);
+    tracing::debug!(
+        pressure = format_args!("title+{:#x}", m.pressure),
+        "LARP_DXGI_STREAM_FEEDBACK: registered g_mem_stream_pressure"
+    );
 }
 
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.

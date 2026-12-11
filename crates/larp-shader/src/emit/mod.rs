@@ -292,6 +292,81 @@ pub fn shader_vgpr_opt() -> bool {
     })
 }
 
+/// Master switch for RE Vertical Slice #1 (zero-visual-loss DXR + bit-exact FP32 shader
+/// optimizations: `LARP_RE_SLICE1`, default on; `0`/`false`/`off`/`no` disables all Slice #1
+/// passes for instant rollback via the shader cache key).
+pub fn re_slice1() -> bool {
+    static SLICE1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLICE1.get_or_init(|| parse_shader_opt_ext(std::env::var("LARP_RE_SLICE1").ok().as_deref()))
+}
+
+pub(crate) fn parse_re_slice1_switch(master: Option<&str>, specific: Option<&str>) -> bool {
+    parse_shader_opt_ext(master) && parse_shader_opt_ext(specific)
+}
+
+/// Whether `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`) is added to triangle-only
+/// DXR ray queries (`LARP_RT_SKIP_PROCEDURAL`, default on when `LARP_RE_SLICE1` is on).
+/// Safe because `larp-gpu::rt::describe()` rejects all non-triangle geometries.
+pub fn rt_skip_procedural() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| {
+        parse_re_slice1_switch(
+            std::env::var("LARP_RE_SLICE1").ok().as_deref(),
+            std::env::var("LARP_RT_SKIP_PROCEDURAL").ok().as_deref(),
+        )
+    })
+}
+
+/// Whether bit-exact FP32 elimination of redundant `v_mul_legacy_f32` zero-guards with a
+/// finite non-zero constant operand is enabled (`LARP_SHADER_LEGACY_MUL_EXACT`, default on
+/// when `LARP_RE_SLICE1` is on). Preserves `NaN`, `Inf`, `0 * K`, `K = 0`, and variable `x * y`.
+pub fn shader_legacy_mul_exact() -> bool {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXACT.get_or_init(|| {
+        parse_re_slice1_switch(
+            std::env::var("LARP_RE_SLICE1").ok().as_deref(),
+            std::env::var("LARP_SHADER_LEGACY_MUL_EXACT").ok().as_deref(),
+        )
+    })
+}
+
+/// Master switch for RE Vertical Slice #6 (bit-exact FP32 `v_med3`/`saturate` collapse:
+/// `LARP_RE_SLICE6`, default on; `0`/`false`/`off`/`no` disables Slice #6 for instant
+/// rollback via the shader cache key).
+pub fn re_slice6() -> bool {
+    static SLICE6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLICE6.get_or_init(|| parse_shader_opt_ext(std::env::var("LARP_RE_SLICE6").ok().as_deref()))
+}
+
+pub(crate) fn parse_re_slice6_switch(master: Option<&str>, specific: Option<&str>) -> bool {
+    parse_shader_opt_ext(master) && parse_shader_opt_ext(specific)
+}
+
+/// Whether bit-exact FP32 collapse of GCN `v_med3_f32`/clamp patterns into
+/// `dx.op.unary.f32(Saturate)` or `FMin(FMax(x, lo), hi)` is enabled
+/// (`LARP_SHADER_MED3_EXACT`, default on when `LARP_RE_SLICE6` is on).
+pub fn shader_med3_exact() -> bool {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXACT.get_or_init(|| {
+        parse_re_slice6_switch(
+            std::env::var("LARP_RE_SLICE6").ok().as_deref(),
+            std::env::var("LARP_SHADER_MED3_EXACT").ok().as_deref(),
+        )
+    })
+}
+
+/// Parses `LARP_RE_SLICE10_DXIL` (Slice #10: bit-exact Wave32 lane/ballot &
+/// saturate/bitmask DXIL cleanup; default ON, `0`/`false`/`off`/`no` disables).
+pub(crate) fn parse_re_slice10_dxil(value: Option<&str>) -> bool {
+    parse_shader_opt_ext(value)
+}
+
+/// Whether Slice #10 bit-exact DXIL passes (`LARP_RE_SLICE10_DXIL`) are enabled.
+pub fn shader_slice10_dxil() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_re_slice10_dxil(std::env::var("LARP_RE_SLICE10_DXIL").ok().as_deref()))
+}
+
 pub(crate) fn parse_shader_fast_math(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),

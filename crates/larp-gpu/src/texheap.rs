@@ -64,9 +64,8 @@ unsafe extern "C" {
 /// The default size of a heap of the pools' when `LARP_VRAM_OPT=0`.
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// Active pool block size in bytes: `32 MiB` under `LARP_VRAM_OPT=1` (halves
-/// trapped free space per texture heap while still fitting 4K BC7 textures),
-/// overridable via `LARP_TEXHEAP_BLOCK_MB` (16–64 MiB).
+/// Active pool block size in bytes: `32 MiB` under `LARP_VRAM_OPT=1` (Slice #10:
+/// restored stable 32 MiB default), overridable via `LARP_TEXHEAP_BLOCK_MB` (16–64 MiB).
 pub(crate) fn block_size() -> u64 {
     static SIZE: OnceLock<u64> = OnceLock::new();
     *SIZE.get_or_init(|| {

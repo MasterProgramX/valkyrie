@@ -136,6 +136,173 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Byte offset of this copy inside `buffer` (`0` for dedicated buffers;
+    /// 256-byte aligned slot offset for `LARP_BUFOBJ_SUBALLOC` slabs).
+    base_offset: u64,
+    /// Allocated backing bytes for `UPLOADED_LIVE` / `room()` (`0` if not slabbed).
+    slab_len: u64,
+    /// RAII slab slot returned to the `BufObjSlab` free list on `Drop`.
+    slab_slot: Option<BufObjSlabSlot>,
+}
+
+/// Parses `LARP_BUFOBJ_SUBALLOC` (Slice #10: opt-in `=1`/`true`/`on`/`yes`; default OFF
+/// to avoid slab contention, keeping the allocator available for A/B testing).
+pub(crate) fn parse_bufobj_suballoc(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn bufobj_suballoc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bufobj_suballoc(std::env::var("LARP_BUFOBJ_SUBALLOC").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "LARP_BUFOBJ_SUBALLOC: 4 MiB / 256 B slab sub-allocator for small VB/IB/CBV bufobj copies"
+        );
+        on
+    })
+}
+
+/// Maximum size (32 KiB) of a `bufobj` eligible for 256-byte slab sub-allocation.
+const BUFOBJ_SLAB_MAX_ALLOC: u64 = 32 << 10;
+/// Size of each device-local slab buffer (4 MiB).
+const BUFOBJ_SLAB_SIZE: u64 = 4 << 20;
+/// Slot alignment (256 bytes: satisfies CBV 256 B, SRV 16 B, VB/IB alignment).
+const BUFOBJ_SLAB_ALIGN: u64 = 256;
+
+/// Pure eligibility check: only small (`<= 32 KiB`) strictly VB/IB/CBV (`bind & !0x07 == 0`)
+/// read-only `bufobj` copies are slabbed. SRV (`0x08`, which may use non-power-of-2 structured
+/// strides like 12/48/76/84 B) and UAV (`0x80`) stay on dedicated 64 KiB resources.
+pub(crate) fn can_suballoc_bufobj(enabled: bool, bind: u16, len: u64) -> bool {
+    enabled && len > 0 && len <= BUFOBJ_SLAB_MAX_ALLOC && bind != 0 && (bind & !0x07) == 0
+}
+
+struct BufObjSlab {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    used: u64,
+    /// Retired free slots: `(offset, size, freed_after_submission)`.
+    free: Vec<(u64, u64, u64)>,
+}
+
+// SAFETY: D3D12 resources are free-threaded and guarded by `BUFOBJ_SLABS`.
+unsafe impl Send for BufObjSlab {}
+
+struct BufObjSlabSlot {
+    slab_idx: usize,
+    offset: u64,
+    size: u64,
+}
+
+impl Drop for BufObjSlabSlot {
+    fn drop(&mut self) {
+        let freed_after = crate::host::started();
+        let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slab) = slabs.get_mut(self.slab_idx) {
+            slab.free.push((self.offset, self.size, freed_after));
+        }
+    }
+}
+
+static BUFOBJ_SLABS: Mutex<Vec<BufObjSlab>> = Mutex::new(Vec::new());
+
+fn bufobj_slab_alloc(len: u64) -> Option<(ID3D12Resource, u64, u64, u64, BufObjSlabSlot)> {
+    let size = len.max(1).next_multiple_of(BUFOBJ_SLAB_ALIGN);
+    let finished = crate::host::finished();
+    {
+        let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, slab) in slabs.iter_mut().enumerate() {
+            // 1. Reuse a GPU-retired free slot of sufficient size.
+            if let Some(pos) = slab.free.iter().position(|&(_, sz, after)| sz >= size && after <= finished) {
+                let (off, sz, after) = slab.free.swap_remove(pos);
+                if sz > size {
+                    slab.free.push((off + size, sz - size, after));
+                }
+                return Some((
+                    slab.buffer.clone(),
+                    slab.gpu + off,
+                    off,
+                    size,
+                    BufObjSlabSlot { slab_idx: idx, offset: off, size },
+                ));
+            }
+            // 2. Bump-allocate from the slab's remaining tail.
+            if slab.used + size <= BUFOBJ_SLAB_SIZE {
+                let off = slab.used;
+                slab.used += size;
+                return Some((
+                    slab.buffer.clone(),
+                    slab.gpu + off,
+                    off,
+                    size,
+                    BufObjSlabSlot { slab_idx: idx, offset: off, size },
+                ));
+            }
+        }
+    }
+    // Allocate a new 4 MiB device-local slab outside the lock.
+    let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, BUFOBJ_SLAB_SIZE)?;
+    crate::host::name(&buffer, || "bufobj slab 4 MiB".into());
+    // SAFETY: live device-local buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = slabs.len();
+    slabs.push(BufObjSlab {
+        buffer: buffer.clone(),
+        gpu,
+        used: size,
+        free: Vec::new(),
+    });
+    Some((
+        buffer,
+        gpu,
+        0,
+        size,
+        BufObjSlabSlot { slab_idx: idx, offset: 0, size },
+    ))
+}
+
+/// Parses `LARP_DESC_ADDR_CACHE` (Slice #10: opt-in `=1`/`true`/`on`/`yes`; default OFF
+/// to avoid thread-local cache churn, keeping the switch available for A/B testing).
+pub(crate) fn parse_desc_addr_cache(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn desc_addr_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_desc_addr_cache(std::env::var("LARP_DESC_ADDR_CACHE").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "LARP_DESC_ADDR_CACHE: 32-entry per-thread direct-mapped shadow address cache"
+        );
+        on
+    })
+}
+
+const ADDR_CACHE_SLOTS: usize = 32;
+
+#[inline]
+pub(crate) fn addr_cache_slot(address: u64) -> usize {
+    (((address >> 12) ^ (address >> 20)) as usize) & (ADDR_CACHE_SLOTS - 1)
+}
+
+struct AddrCacheEntry {
+    opened: u64,
+    start: u64,
+    end: u64,
+    copy: Arc<Shadow>,
+}
+
+thread_local! {
+    static ADDR_CACHE: std::cell::RefCell<[Option<AddrCacheEntry>; ADDR_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; ADDR_CACHE_SLOTS]) };
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1482,7 +1649,8 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            let backing = if self.slab_len > 0 { self.slab_len } else { self.len.next_multiple_of(1 << 16) };
+            UPLOADED_LIVE[1].fetch_sub(backing, Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -1691,9 +1859,14 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Byte offset of this copy inside its host `buffer` (non-zero for slabbed `bufobj` copies).
+    pub(crate) fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base_offset + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -1703,10 +1876,17 @@ impl Shadow {
 
     /// Bytes from a title address to the end of the host buffer: a copy in
     /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// [`Shadow::uploaded_copy`]), or on 256 B inside a `LARP_BUFOBJ_SUBALLOC`
+    /// slab, so a view the host wants on 256 bytes has room past the title's
+    /// last byte without ever crossing into a neighbor slab slot.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.slab_len > 0 {
+            self.slab_len
+        } else if self.owned {
+            self.len.next_multiple_of(1 << 16)
+        } else {
+            self.len
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -1756,9 +1936,9 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address from the host buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.base_offset + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -1898,6 +2078,9 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            base_offset: 0,
+            slab_len: 0,
+            slab_slot: None,
         }
     }
 
@@ -2113,17 +2296,28 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let (buffer, gpu, base_offset, backing, slab_len, slab_slot) =
+            if can_suballoc_bufobj(bufobj_suballoc_enabled(), object.bind, len)
+                && let Some((buf, gpu, off, sz, slot)) = bufobj_slab_alloc(len)
+            {
+                (buf, gpu, off, sz, sz, Some(slot))
+            } else {
+                let size = len.next_multiple_of(1 << 16);
+                let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                (buffer, gpu, 0, size, 0, None)
+            };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.base_offset = base_offset;
+        shadow.slab_len = slab_len;
+        shadow.slab_slot = slab_slot;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(backing, Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -3959,7 +4153,50 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    // Slice #9: 32-entry per-thread direct-mapped address cache (`LARP_DESC_ADDR_CACHE=1`)
+    // eliminates repeated `BUFFERS.read()` + BTreeMap range lookups on all recording threads.
+    let use_cache = desc_addr_cache_enabled();
+    let slot = if use_cache { addr_cache_slot(address) } else { 0 };
+    if use_cache {
+        let hit = ADDR_CACHE.with_borrow_mut(|cache| {
+            if let Some(entry) = &cache[slot] {
+                if entry.opened == opened && entry.start <= address && end <= entry.end {
+                    return Some(Arc::clone(&entry.copy));
+                }
+                if entry.opened != opened {
+                    cache[slot] = None;
+                }
+            }
+            None
+        });
+        if let Some(copy) = hit {
+            return Some(Found::Shared(copy));
+        }
+    }
+    let res = lookup(address, len, end);
+    if use_cache
+        && let Some(ref copy) = res
+        && !copy.window
+        && !copy.fed
+        && copy.len > 0
+        && OPENED.load(Ordering::Acquire) == opened
+    {
+        let (c_start, c_len) = copy.span();
+        if let Some(c_end) = c_start.checked_add(c_len)
+            && c_start <= address
+            && end <= c_end
+        {
+            ADDR_CACHE.with_borrow_mut(|cache| {
+                cache[slot] = Some(AddrCacheEntry {
+                    opened,
+                    start: c_start,
+                    end: c_end,
+                    copy: Arc::clone(copy),
+                });
+            });
+        }
+    }
+    res.map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -4820,5 +5057,43 @@ mod tests {
         assert!(pool_take(PooledKind::CardMapped, 65_536).is_none());
         assert!(pool_take(PooledKind::Shared, 0).is_none());
         assert!(pool_take(PooledKind::Shared, SHADOW_POOL_MAX_SINGLE_BYTES + 1).is_none());
+    }
+
+    #[test]
+    fn bufobj_suballoc_policy_and_rollback() {
+        use super::{BUFOBJ_SLAB_MAX_ALLOC, can_suballoc_bufobj, parse_bufobj_suballoc};
+        // Slice #10: default OFF (opt-in via =1/true/on/yes).
+        assert!(!parse_bufobj_suballoc(None));
+        assert!(parse_bufobj_suballoc(Some("1")));
+        assert!(parse_bufobj_suballoc(Some("true")));
+        assert!(!parse_bufobj_suballoc(Some("0")));
+        assert!(!parse_bufobj_suballoc(Some("off")));
+
+        // Strictly VB (0x1), IB (0x2), CBV (0x4) <= 32 KiB eligible.
+        assert!(can_suballoc_bufobj(true, 0x01, 1024));
+        assert!(can_suballoc_bufobj(true, 0x02, 4096));
+        assert!(can_suballoc_bufobj(true, 0x04, 256));
+        assert!(can_suballoc_bufobj(true, 0x07, BUFOBJ_SLAB_MAX_ALLOC));
+
+        // Rollback, oversized, empty, SRV (0x08), UAV (0x80), CopyDest (0x100) excluded.
+        assert!(!can_suballoc_bufobj(false, 0x04, 256));
+        assert!(!can_suballoc_bufobj(true, 0x04, 0));
+        assert!(!can_suballoc_bufobj(true, 0x04, BUFOBJ_SLAB_MAX_ALLOC + 1));
+        assert!(!can_suballoc_bufobj(true, 0x08, 1024));
+        assert!(!can_suballoc_bufobj(true, 0x80, 1024));
+        assert!(!can_suballoc_bufobj(true, 0x100, 1024));
+    }
+
+    #[test]
+    fn desc_addr_cache_switch_and_slot_index() {
+        use super::{ADDR_CACHE_SLOTS, addr_cache_slot, parse_desc_addr_cache};
+        // Slice #10: default OFF (opt-in via =1/true/on/yes).
+        assert!(!parse_desc_addr_cache(None));
+        assert!(parse_desc_addr_cache(Some("1")));
+        assert!(parse_desc_addr_cache(Some("on")));
+        assert!(!parse_desc_addr_cache(Some("0")));
+        assert!(!parse_desc_addr_cache(Some("false")));
+        assert!(addr_cache_slot(0x1_5000_0000) < ADDR_CACHE_SLOTS);
+        assert_ne!(addr_cache_slot(0x1_5000_0000), addr_cache_slot(0x1_5000_1000));
     }
 }

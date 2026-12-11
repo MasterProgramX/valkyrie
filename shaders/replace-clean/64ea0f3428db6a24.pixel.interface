@@ -1,0 +1,4 @@
+# 64ea0f3428db6a24 (replace-clean): 100% FP32 IEEE-strict SM 6.6 Top #4 G-Buffer PS (twin of 6539386abadf88c7).
+user 11 heap-view-slot
+user 15 view-heap-limit
+slot-views keep

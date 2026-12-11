@@ -62,6 +62,38 @@ impl Module {
         vgpr_opt: bool,
         protected_outputs: &[u32],
     ) -> bool {
+        self.optimise_ext_pipeline(
+            mask,
+            wave_size,
+            fast_math,
+            fp16,
+            native_fp16,
+            vgpr_opt,
+            false,
+            false,
+            false,
+            protected_outputs,
+        )
+    }
+
+    /// Full extended optimization pipeline including RE Vertical Slice #1's FP32-strict
+    /// `legacy_mul_exact` pass (`LARP_RE_SLICE1` / `LARP_SHADER_LEGACY_MUL_EXACT`),
+    /// RE Vertical Slice #6's FP32-strict `med3_exact` pass (`LARP_RE_SLICE6` /
+    /// `LARP_SHADER_MED3_EXACT`), and Slice #10's bit-exact DXIL pass (`LARP_RE_SLICE10_DXIL`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn optimise_ext_pipeline(
+        &mut self,
+        mask: u32,
+        wave_size: Option<u32>,
+        fast_math: bool,
+        fp16: bool,
+        native_fp16: bool,
+        vgpr_opt: bool,
+        legacy_mul_exact: bool,
+        med3_exact: bool,
+        slice10_dxil: bool,
+        protected_outputs: &[u32],
+    ) -> bool {
         use super::super::opt_ext_bits as bits;
         let alg = mask & bits::ALGEBRAIC != 0;
         let wave_reduce = mask & bits::WAVE_REDUCE != 0;
@@ -82,6 +114,15 @@ impl Module {
             }
             if mask & bits::CSE != 0 {
                 round |= self.cse_dom_handles();
+            }
+            if legacy_mul_exact && alg {
+                round |= self.simplify_exact_legacy_mul_const();
+            }
+            if med3_exact && alg {
+                round |= self.simplify_exact_med3_saturate();
+            }
+            if slice10_dxil && alg {
+                round |= self.simplify_slice10_dxil(wave32);
             }
             if fast_math && alg {
                 round |= self.relax_legacy_mul(protected_outputs);
@@ -257,22 +298,58 @@ impl Module {
     /// pixel's own `storeOutput` (which is discarded whenever `cond == true`).
     /// For every surviving pixel (`cond == false`), the select always yields `live_val`.
     fn simplify_discard_dead_selects(&mut self) -> bool {
-        let mut block_discards: Vec<(usize, Vec<V>)> = Vec::new();
-        for (b, blk) in self.blocks.iter().enumerate() {
+        // Collect both `discard(c)` conditions AND their inverted `alive` conditions
+        // (`c == xor(alive, true)`), plus deduplicate redundant `dx.op.discard(c)` in the same block.
+        let mut block_discards: Vec<(usize, Vec<V>, Vec<V>)> = Vec::new();
+        let mut deduped_discards = false;
+        for b in 0..self.blocks.len() {
             let mut conds: Vec<V> = Vec::new();
-            for &id in &blk.body {
+            let mut alives: Vec<V> = Vec::new();
+            let mut keep_body = Vec::with_capacity(self.blocks[b].body.len());
+            let mut removed = false;
+            for &id in &self.blocks[b].body {
+                let mut drop_inst = false;
                 if let Op::Call(fid, ref args) = self.insts[id as usize].op
                     && args.len() >= 2
                     && self.funcs.get(fid as usize).is_some_and(|f| f.name == "dx.op.discard")
                     && let cond = args[1]
                     && matches!(cond, V::Inst(_))
-                    && !conds.contains(&cond)
                 {
-                    conds.push(cond);
+                    if conds.contains(&cond) {
+                        // Identical discard condition already emitted earlier in this block.
+                        drop_inst = true;
+                        removed = true;
+                    } else {
+                        conds.push(cond);
+                        if let V::Inst(cid) = cond
+                            && let Op::Bin(super::Bin::Xor, a, k) = self.insts[cid as usize].op
+                        {
+                            let alive_v = if self.int_value(k).is_some_and(|kv| (kv & 1) != 0) {
+                                Some(a)
+                            } else if self.int_value(a).is_some_and(|kv| (kv & 1) != 0) {
+                                Some(k)
+                            } else {
+                                None
+                            };
+                            if let Some(av) = alive_v
+                                && matches!(av, V::Inst(_))
+                                && !alives.contains(&av)
+                            {
+                                alives.push(av);
+                            }
+                        }
+                    }
+                }
+                if !drop_inst {
+                    keep_body.push(id);
                 }
             }
+            if removed {
+                self.blocks[b].body = keep_body;
+                deduped_discards = true;
+            }
             if !conds.is_empty() {
-                block_discards.push((b, conds));
+                block_discards.push((b, conds, alives));
             }
         }
         if block_discards.is_empty() {
@@ -336,19 +413,23 @@ impl Module {
         }
 
         let mut rep: Vec<Option<V>> = vec![None; n_inst];
-        for (b, conds) in block_discards {
+        for (b, conds, alives) in block_discards {
             for &id in &self.blocks[b].body {
                 if protected[id as usize] {
                     continue;
                 }
-                if let Op::Select(c, _dead, live) = self.insts[id as usize].op
-                    && conds.contains(&c)
-                {
-                    rep[id as usize] = Some(live);
+                if let Op::Select(c, t_arm, f_arm) = self.insts[id as usize].op {
+                    if conds.contains(&c) {
+                        // discard(c) kills lanes where c == true -> live arm is f_arm.
+                        rep[id as usize] = Some(f_arm);
+                    } else if alives.contains(&c) {
+                        // discard(xor(alive, true)) kills lanes where alive == false -> live arm is t_arm.
+                        rep[id as usize] = Some(t_arm);
+                    }
                 }
             }
         }
-        self.apply_rep(&rep)
+        self.apply_rep(&rep) || deduped_discards
     }
 
     fn simplify_ext(&mut self, alg: bool, wave_reduce: bool, wave32: bool) -> bool {
@@ -2958,6 +3039,635 @@ impl Module {
         self.apply_rep(&rep)
     }
 
+    /// RE Vertical Slice #1 — FP32-strict, zero-visual-loss elimination of redundant
+    /// `v_mul_legacy_f32(x, K)` zero-guards when one operand `K` is a finite non-zero f32
+    /// constant (`K.is_finite() && K != 0.0`).
+    ///
+    /// Proof of IEEE-754 equivalence for `select(fcmp oeq x, ±0.0, +0.0, fmul(x, K))`:
+    /// - `x = NaN`: `oeq(NaN, 0)` is false -> both return `NaN`.
+    /// - `x = ±Inf`: `oeq(±Inf, 0)` is false -> both return `±Inf` (since `K` is finite and `!= 0`,
+    ///   `±Inf * K` never produces `NaN`).
+    /// - `x = finite != 0`: `oeq(x, 0)` is false -> both return `fmul(x, K)`.
+    /// - `x = ±0.0`: `legacy_mul` returns `+0.0`; `fmul(±0.0, K)` returns `±0.0` (numerically
+    ///   identical to `+0.0`). To remain bit-exact even for the sign bit of `-0.0`, we keep the
+    ///   guard whenever ANY consumer can observe the sign bit of zero (`bitcast`, float division
+    ///   denominator, `rcp`/`log`/`rsqrt`, raw/typed buffer stores, or `phi` feeding them).
+    /// - Never touches `K = ±0.0`, `K = NaN`, `K = ±Inf`, or variable `x * y`.
+    fn simplify_exact_legacy_mul_const(&mut self) -> bool {
+        let n_inst = self.insts.len();
+        let float_ty = |m: &Module, v: V| -> bool {
+            match v {
+                V::Inst(id) => matches!(m.types.get(m.insts[id as usize].ty.0 as usize), Some(&TypeDef::Float)),
+                V::Const(c) => matches!(m.consts.get(c as usize), Some((_, Const::Float(_)))),
+                _ => false,
+            }
+        };
+        let is_finite_nonzero_f32_const = |v: V| -> bool {
+            self.float_value_bits(v).is_some_and(|bits| {
+                let f = f32::from_bits(bits);
+                f.is_finite() && f != 0.0
+            })
+        };
+        let is_zero_cmp = |cmp_id: u32| -> Option<V> {
+            let Op::Cmp(pred::OEQ, x, y) = self.insts[cmp_id as usize].op else {
+                return None;
+            };
+            let is_zero = |v: V| matches!(self.float_value_bits(v), Some(0 | 0x8000_0000));
+            if is_zero(y) {
+                Some(x)
+            } else if is_zero(x) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+
+        // Build direct user lists so we can verify no consumer observes the sign bit of -0.0.
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n_inst];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(op_id) = v {
+                        users[op_id as usize].push(id);
+                    }
+                });
+            }
+        }
+
+        let observes_neg_zero_sign = |select_id: u32| -> bool {
+            let target = V::Inst(select_id);
+            for &u in &users[select_id as usize] {
+                match &self.insts[u as usize].op {
+                    Op::Cast(Cast::Bitcast, _) => return true,
+                    Op::Bin(super::Bin::SDiv | super::Bin::URem, _, denom)
+                        if *denom == target
+                            && matches!(
+                                self.types.get(self.insts[u as usize].ty.0 as usize),
+                                Some(&TypeDef::Float)
+                            ) =>
+                    {
+                        return true;
+                    }
+                    Op::Call(fid, args) => {
+                        let name = self.funcs.get(*fid as usize).map_or("", |f| f.name.as_str());
+                        if name.starts_with("dx.op.unary.f") {
+                            // Rcp (23), Log (24), Rsqrt (25): sign of -0.0 changes +/-Inf or NaN.
+                            if matches!(args.first().and_then(|&a| self.int_value(a)), Some(23 | 24 | 25)) {
+                                return true;
+                            }
+                        } else if name.starts_with("dx.op.rawBufferStore")
+                            || name.starts_with("dx.op.bufferStore")
+                        {
+                            // Raw/typed buffer stores may be read back as raw u32 bits.
+                            return true;
+                        }
+                    }
+                    Op::Store(..) => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
+
+        let mut rep: Vec<Option<V>> = vec![None; n_inst];
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Select(cond, z, mul_v) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.float_value_bits(z) != Some(0) {
+                    continue;
+                }
+                let V::Inst(mid) = mul_v else {
+                    continue;
+                };
+                let Op::Bin(super::Bin::Mul, a, b) = self.insts[mid as usize].op else {
+                    continue;
+                };
+                if !float_ty(self, mul_v) {
+                    continue;
+                }
+                let a_const = is_finite_nonzero_f32_const(a);
+                let b_const = is_finite_nonzero_f32_const(b);
+                if !(a_const || b_const) {
+                    continue;
+                }
+                let V::Inst(cid) = cond else {
+                    continue;
+                };
+                let matches_guard = match self.insts[cid as usize].op {
+                    Op::Cmp(pred::OEQ, _, _) => match is_zero_cmp(cid) {
+                        Some(v) if v == a && b_const => true,
+                        Some(v) if v == b && a_const => true,
+                        _ => false,
+                    },
+                    Op::Bin(super::Bin::Or, V::Inst(c1), V::Inst(c2)) => {
+                        match (is_zero_cmp(c1), is_zero_cmp(c2)) {
+                            (Some(v1), Some(v2))
+                                if (v1 == a && v2 == b) || (v1 == b && v2 == a) =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if matches_guard && !observes_neg_zero_sign(id) {
+                    rep[id as usize] = Some(mul_v);
+                }
+            }
+        }
+        self.apply_rep(&rep)
+    }
+
+    /// RE Vertical Slice #6 (Pilar 3 — bit-exact FP32 `v_med3_f32` / `saturate` collapse,
+    /// `LARP_RE_SLICE6` / `LARP_SHADER_MED3_EXACT`):
+    ///
+    /// Collapses GCN `v_med3_f32` emulation emitted by `lower.rs::med3(a, b, third)` when two
+    /// operands are finite non-NaN constants `lo_k <= hi_k` and the third is a variable `x`:
+    /// - For `(lo_k, hi_k) = (+0.0, 1.0)` with no sign-sensitive consumer of `-0.0`:
+    ///   replaces the 16+ op NaN-guarded `med3` cascade with 1 op `dx.op.unary.f32(Saturate, x)`
+    ///   (DXIL `Saturate(NaN) == +0.0 == med3(NaN, +0.0, 1.0)`).
+    /// - For any finite `[lo_k, hi_k]` (`lo_k <= hi_k`), or when a consumer observes the sign
+    ///   bit of `-0.0`: replaces the 16+ op cascade with 2 ops `FMin(FMax(x, lo_k), hi_k)`
+    ///   (DXIL `FMax`/`FMin` are IEEE `maxNum`/`minNum`, so `FMin(FMax(NaN, lo_k), hi_k) == lo_k`,
+    ///   matching GCN `v_med3_f32` on `NaN`, `±Inf`, `< lo_k`, `[lo_k, hi_k]`, and `> hi_k`).
+    /// - Also collapses bare `FMin(FMax(x, +0.0), 1.0)` -> `dx.op.unary.f32(Saturate, x)` when
+    ///   no consumer observes `-0.0` sign bits.
+    /// - Strictly protects bare `FMax(FMin(x, 1.0), +0.0)` (differs on `NaN`: yields `1.0` vs `+0.0`),
+    ///   `NaN`/`±Inf` constants, 3-variable `med3`, and sign-sensitive consumers.
+    fn simplify_exact_med3_saturate(&mut self) -> bool {
+        let n_inst = self.insts.len();
+        let is_f32_ty = |m: &Module, ty: super::Ty| -> bool {
+            matches!(m.types.get(ty.0 as usize), Some(&TypeDef::Float))
+        };
+        let is_finite_f32_const = |m: &Module, v: V| -> Option<f32> {
+            let bits = m.float_value_bits(v)?;
+            let f = f32::from_bits(bits);
+            f.is_finite().then_some(f)
+        };
+        // Returns `(opcode, a, b)` for `dx.op.binary.f32` with FMax (35) or FMin (36).
+        let binary_f32 = |m: &Module, v: V| -> Option<(u32, V, V)> {
+            let V::Inst(id) = v else { return None };
+            let Op::Call(fid, ref args) = m.insts[id as usize].op else {
+                return None;
+            };
+            if args.len() < 3 || m.funcs.get(fid as usize).is_none_or(|f| f.name != "dx.op.binary.f32") {
+                return None;
+            }
+            let op = m.int_value(args[0])? as u32;
+            if op == 35 || op == 36 {
+                Some((op, args[1], args[2]))
+            } else {
+                None
+            }
+        };
+        // Recognizes `lower.rs::is_nan_f32(x)` (`IUGT(And(bitcast_i32(x), 0x7FFF_FFFF), 0x7F80_0000)`),
+        // `Cmp(UNO, x, x)`, and `Or` combinations with finite-constant NaN checks or constant `false`.
+        fn matches_nan_check(m: &Module, cond: V, x: V, depth: u8) -> bool {
+            if depth > 6 {
+                return false;
+            }
+            let V::Inst(cid) = cond else { return false };
+            match m.insts[cid as usize].op {
+                Op::Cmp(pred::UNO, a, b) => a == x && b == x,
+                Op::Cmp(pred::IUGT, V::Inst(abs_id), inf_v)
+                    if m.int_value(inf_v) == Some(0x7F80_0000) =>
+                {
+                    if let Op::Bin(super::Bin::And, src, mask_v) = m.insts[abs_id as usize].op
+                        && m.int_value(mask_v) == Some(0x7FFF_FFFF)
+                    {
+                        if let V::Inst(bc_id) = src
+                            && let Op::Cast(Cast::Bitcast, orig) = m.insts[bc_id as usize].op
+                        {
+                            return orig == x;
+                        }
+                        // Also allow when `x` itself is a bitcast of `src` (i32 -> f32).
+                        if let V::Inst(x_id) = x
+                            && let Op::Cast(Cast::Bitcast, orig_i32) = m.insts[x_id as usize].op
+                        {
+                            return orig_i32 == src;
+                        }
+                    }
+                    false
+                }
+                Op::Bin(super::Bin::Or, lhs, rhs) => {
+                    let is_false_or_const_nan = |v: V| -> bool {
+                        if m.int_value(v) == Some(0) {
+                            return true;
+                        }
+                        if let V::Inst(id) = v {
+                            match m.insts[id as usize].op {
+                                Op::Cmp(pred::UNO, a, b) => {
+                                    a == b
+                                        && m.float_value_bits(a).is_some_and(|bits| f32::from_bits(bits).is_finite())
+                                }
+                                Op::Cmp(pred::IUGT, V::Inst(abs_id), inf_v)
+                                    if m.int_value(inf_v) == Some(0x7F80_0000) =>
+                                {
+                                    if let Op::Bin(super::Bin::And, src, mask_v) = m.insts[abs_id as usize].op
+                                        && m.int_value(mask_v) == Some(0x7FFF_FFFF)
+                                    {
+                                        if let Some(k) = m.int_value(src) {
+                                            return f32::from_bits(k as u32).is_finite();
+                                        }
+                                        if let V::Inst(bc_id) = src
+                                            && let Op::Cast(Cast::Bitcast, orig) = m.insts[bc_id as usize].op
+                                        {
+                                            return m
+                                                .float_value_bits(orig)
+                                                .is_some_and(|bits| f32::from_bits(bits).is_finite());
+                                        }
+                                    }
+                                    false
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    (matches_nan_check(m, lhs, x, depth + 1) && is_false_or_const_nan(rhs))
+                        || (matches_nan_check(m, rhs, x, depth + 1) && is_false_or_const_nan(lhs))
+                }
+                _ => false,
+            }
+        }
+
+        // Build direct user lists to guard sign-of-negative-zero sensitive consumers.
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n_inst];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(op_id) = v {
+                        users[op_id as usize].push(id);
+                    }
+                });
+            }
+        }
+        let observes_neg_zero_sign = |m: &Module, target_id: u32| -> bool {
+            let target = V::Inst(target_id);
+            for &u in &users[target_id as usize] {
+                match &m.insts[u as usize].op {
+                    Op::Cast(Cast::Bitcast, _) => return true,
+                    Op::Bin(super::Bin::SDiv | super::Bin::URem, _, denom)
+                        if *denom == target && is_f32_ty(m, m.insts[u as usize].ty) =>
+                    {
+                        return true;
+                    }
+                    Op::Call(fid, args) => {
+                        let name = m.funcs.get(*fid as usize).map_or("", |f| f.name.as_str());
+                        if name.starts_with("dx.op.unary.f") {
+                            if matches!(args.first().and_then(|&a| m.int_value(a)), Some(23 | 24 | 25)) {
+                                return true;
+                            }
+                        } else if name.starts_with("dx.op.rawBufferStore")
+                            || name.starts_with("dx.op.bufferStore")
+                        {
+                            return true;
+                        }
+                    }
+                    Op::Store(..) => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
+
+        // Plan rewrites: (block_idx, inst_id, Rewrite)
+        enum Rewrite {
+            Saturate(V),
+            Clamp { x: V, lo_bits: u32, hi_bits: u32 },
+        }
+        let mut planned: Vec<(usize, u32, Rewrite)> = Vec::new();
+
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            for &id in &blk.body {
+                if !is_f32_ty(self, self.insts[id as usize].ty) {
+                    continue;
+                }
+                // Pattern 1: Select(nan_cond, least, median) from lower.rs::med3(a, b, third).
+                if let Op::Select(cond, least_v, median_v) = self.insts[id as usize].op {
+                    // median = FMax(lo, t) where t = FMin(hi, third) (in either operand order).
+                    if let Some((35, m0, m1)) = binary_f32(self, median_v) {
+                        let try_arms = |lo_v: V, t_v: V| -> Option<(V, f32, f32)> {
+                            let (36, h_v, third_v) = binary_f32(self, t_v)? else {
+                                return None;
+                            };
+                            // Subcase 1a: Unfolded 3-arg med3: lo = FMin(a, b), hi = FMax(a, b), least = FMin(lo, third).
+                            if let Some((36, a, b)) = binary_f32(self, lo_v)
+                                && let Some((35, ha, hb)) = binary_f32(self, h_v)
+                                && ((a == ha && b == hb) || (a == hb && b == ha))
+                                && let Some((36, l0, l1)) = binary_f32(self, least_v)
+                                && ((l0 == lo_v && l1 == third_v) || (l0 == third_v && l1 == lo_v))
+                            {
+                                let args = [a, b, third_v];
+                                let mut consts = Vec::new();
+                                let mut vars = Vec::new();
+                                for v in args {
+                                    if let Some(f) = is_finite_f32_const(self, v) {
+                                        consts.push(f);
+                                    } else {
+                                        vars.push(v);
+                                    }
+                                }
+                                if consts.len() == 2 && vars.len() == 1 {
+                                    let (lo_k, hi_k) = if consts[0] <= consts[1] {
+                                        (consts[0], consts[1])
+                                    } else {
+                                        (consts[1], consts[0])
+                                    };
+                                    return Some((vars[0], lo_k, hi_k));
+                                }
+                            }
+                            // Subcase 1b: Partially constant-folded med3: lo_v = lo_k, h_v = hi_k (or vice versa),
+                            // median = FMax(lo_k, FMin(hi_k, x)), least = FMin(lo_k, x).
+                            if let Some(lo_k) = is_finite_f32_const(self, lo_v) {
+                                let (hi_k, x) = if let Some(hk) = is_finite_f32_const(self, h_v) {
+                                    (hk, third_v)
+                                } else if let Some(hk) = is_finite_f32_const(self, third_v) {
+                                    (hk, h_v)
+                                } else {
+                                    return None;
+                                };
+                                if lo_k <= hi_k
+                                    && is_finite_f32_const(self, x).is_none()
+                                    && let Some((36, l0, l1)) = binary_f32(self, least_v)
+                                    && ((is_finite_f32_const(self, l0) == Some(lo_k) && l1 == x)
+                                        || (is_finite_f32_const(self, l1) == Some(lo_k) && l0 == x))
+                                {
+                                    return Some((x, lo_k, hi_k));
+                                }
+                            }
+                            None
+                        };
+
+                        if let Some((x, lo_k, hi_k)) = try_arms(m0, m1).or_else(|| try_arms(m1, m0))
+                            && matches_nan_check(self, cond, x, 0)
+                        {
+                            let is_unit_sat = lo_k.to_bits() == 0x0000_0000
+                                && hi_k.to_bits() == 0x3F80_0000
+                                && !observes_neg_zero_sign(self, id);
+                            if is_unit_sat {
+                                planned.push((bi, id, Rewrite::Saturate(x)));
+                            } else {
+                                planned.push((
+                                    bi,
+                                    id,
+                                    Rewrite::Clamp {
+                                        x,
+                                        lo_bits: lo_k.to_bits(),
+                                        hi_bits: hi_k.to_bits(),
+                                    },
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // Pattern 2: Bare FMin(FMax(x, +0.0), 1.0) -> Saturate(x) (exact on NaN: both yield +0.0).
+                if let Some((36, f0, f1)) = binary_f32(self, V::Inst(id)) {
+                    let match_sat = |one_v: V, inner_v: V| -> Option<V> {
+                        if self.float_value_bits(one_v) != Some(0x3F80_0000) {
+                            return None;
+                        }
+                        let (35, a, b) = binary_f32(self, inner_v)? else {
+                            return None;
+                        };
+                        if self.float_value_bits(a) == Some(0x0000_0000) {
+                            Some(b)
+                        } else if self.float_value_bits(b) == Some(0x0000_0000) {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(x) = match_sat(f0, f1).or_else(|| match_sat(f1, f0))
+                        && !observes_neg_zero_sign(self, id)
+                    {
+                        planned.push((bi, id, Rewrite::Saturate(x)));
+                    }
+                }
+            }
+        }
+
+        if planned.is_empty() {
+            return false;
+        }
+
+        let i32_ty = self.int(32);
+        let f32_ty = self.float();
+        let mut fn_unary_f32: Option<u32> = None;
+        let mut fn_binary_f32: Option<u32> = None;
+        let op_sat = self.i32(7);
+        let op_fmax = self.i32(35);
+        let op_fmin = self.i32(36);
+
+        for (bi, id, rewrite) in planned {
+            match rewrite {
+                Rewrite::Saturate(x) => {
+                    let fid = *fn_unary_f32.get_or_insert_with(|| {
+                        let ft = self.func_ty(f32_ty, vec![i32_ty, f32_ty]);
+                        let V::Func(f) =
+                            self.function("dx.op.unary.f32", ft, Some(super::Attr::ReadNone), false)
+                        else {
+                            unreachable!()
+                        };
+                        f
+                    });
+                    self.insts[id as usize].op = Op::Call(fid, vec![op_sat, x]);
+                }
+                Rewrite::Clamp { x, lo_bits, hi_bits } => {
+                    let fid = *fn_binary_f32.get_or_insert_with(|| {
+                        let ft = self.func_ty(f32_ty, vec![i32_ty, f32_ty, f32_ty]);
+                        let V::Func(f) =
+                            self.function("dx.op.binary.f32", ft, Some(super::Attr::ReadNone), false)
+                        else {
+                            unreachable!()
+                        };
+                        f
+                    });
+                    let lo_c = self.f32(lo_bits);
+                    let hi_c = self.f32(hi_bits);
+                    // Insert FMax(x, lo_c) right before `id` in block `bi`, then rewrite `id` to FMin(max_v, hi_c).
+                    let max_id = self.insts.len() as u32;
+                    self.insts.push(super::Inst {
+                        ty: f32_ty,
+                        op: Op::Call(fid, vec![op_fmax, x, lo_c]),
+                    });
+                    if let Some(pos) = self.blocks[bi].body.iter().position(|&b_id| b_id == id) {
+                        self.blocks[bi].body.insert(pos, max_id);
+                    }
+                    self.insts[id as usize].op = Op::Call(fid, vec![op_fmin, V::Inst(max_id), hi_c]);
+                }
+            }
+        }
+        true
+    }
+
+    /// Slice #10 bit-exact DXIL optimization pass (`LARP_RE_SLICE10_DXIL`):
+    ///
+    /// 1. **Wave32 lane/ballot exact identities** (when host is Wave32, `lane in 0..32`):
+    ///    - `ICmp(IULT, waveGetLaneIndex(), k)` with `k >= 32` -> `true`
+    ///    - `ICmp(IUGE, waveGetLaneIndex(), k)` with `k >= 32` -> `false`
+    ///    - `And(waveGetLaneIndex(), mask)` with `(mask & 31) == 31` -> `waveGetLaneIndex()`
+    ///    - `Extract(waveActiveBallot(false), idx)` -> `0`
+    ///    - `waveReadLaneFirst(waveReadLaneFirst(x))` -> `waveReadLaneFirst(x)`
+    ///    - `waveReadLaneAt(x, waveGetLaneIndex())` -> `x`
+    /// 2. **Exact `Saturate` range-bound & bitmask absorption identities (FP32 strict):**
+    ///    - `FMax(Saturate(x), +0.0)` -> `Saturate(x)` (Saturate is always in `[+0.0, 1.0]`, never NaN)
+    ///    - `FMin(Saturate(x), 1.0)` -> `Saturate(x)`
+    ///    - `And(Or(x, k), k)` -> `k` and `Or(And(x, k), k)` -> `k`
+    fn simplify_slice10_dxil(&mut self, wave32: bool) -> bool {
+        let is_lane_index = |m: &Module, v: V| -> bool {
+            let V::Inst(id) = v else { return false };
+            matches!(
+                m.insts[id as usize].op,
+                Op::Call(fid, _) if m.funcs.get(fid as usize).is_some_and(|f| f.name == "dx.op.waveGetLaneIndex")
+            )
+        };
+        let is_saturate_f32 = |m: &Module, v: V| -> bool {
+            let V::Inst(id) = v else { return false };
+            matches!(
+                m.insts[id as usize].op,
+                Op::Call(fid, ref args)
+                    if args.len() >= 2
+                        && m.funcs.get(fid as usize).is_some_and(|f| f.name == "dx.op.unary.f32")
+                        && m.int_value(args[0]) == Some(7)
+            )
+        };
+        let k_true = self.bool(true);
+        let k_false = self.bool(false);
+        let mut rep: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut zero_consts: Vec<(usize, super::Ty)> = Vec::new();
+
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let i = id as usize;
+                let ty = self.insts[i].ty;
+                let replacement: Option<V> = match &self.insts[i].op {
+                    // Wave32: lane index is strictly 0..=31.
+                    Op::Cmp(pred::IULT, a, b) if wave32 && is_lane_index(self, *a) => {
+                        self.int_value(*b).and_then(|k| ((k as u32) >= 32).then_some(k_true))
+                    }
+                    Op::Cmp(pred::IUGE, a, b) if wave32 && is_lane_index(self, *a) => {
+                        self.int_value(*b).and_then(|k| ((k as u32) >= 32).then_some(k_false))
+                    }
+                    Op::Bin(super::Bin::And, a, b) => {
+                        if wave32
+                            && is_lane_index(self, *a)
+                            && self.int_value(*b).is_some_and(|k| (k & 31) == 31)
+                        {
+                            Some(*a)
+                        } else if wave32
+                            && is_lane_index(self, *b)
+                            && self.int_value(*a).is_some_and(|k| (k & 31) == 31)
+                        {
+                            Some(*b)
+                        } else if let V::Inst(aid) = *a
+                            && let Op::Bin(super::Bin::Or, x, y) = self.insts[aid as usize].op
+                            && (x == *b || y == *b)
+                        {
+                            // Absorption: (x | k) & k == k
+                            Some(*b)
+                        } else if let V::Inst(bid) = *b
+                            && let Op::Bin(super::Bin::Or, x, y) = self.insts[bid as usize].op
+                            && (x == *a || y == *a)
+                        {
+                            Some(*a)
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(super::Bin::Or, a, b) => {
+                        if let V::Inst(aid) = *a
+                            && let Op::Bin(super::Bin::And, x, y) = self.insts[aid as usize].op
+                            && (x == *b || y == *b)
+                        {
+                            // Absorption: (x & k) | k == k
+                            Some(*b)
+                        } else if let V::Inst(bid) = *b
+                            && let Op::Bin(super::Bin::And, x, y) = self.insts[bid as usize].op
+                            && (x == *a || y == *a)
+                        {
+                            Some(*a)
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Extract(V::Inst(src_id), _) => {
+                        if let Op::Call(fid, ref args) = self.insts[*src_id as usize].op
+                            && args.len() >= 2
+                            && self.funcs.get(fid as usize).is_some_and(|f| f.name == "dx.op.waveActiveBallot")
+                            && self.int_value(args[1]) == Some(0)
+                        {
+                            zero_consts.push((i, ty));
+                        }
+                        None
+                    }
+                    Op::Call(fid, args) => {
+                        let fname = self.funcs.get(*fid as usize).map_or("", |f| f.name.as_str());
+                        if fname.starts_with("dx.op.waveReadLaneFirst.") && args.len() >= 2 {
+                            // waveReadLaneFirst(waveReadLaneFirst(x)) -> waveReadLaneFirst(x)
+                            if let V::Inst(inner_id) = args[1]
+                                && matches!(
+                                    self.insts[inner_id as usize].op,
+                                    Op::Call(ifid, _) if self.funcs.get(ifid as usize).is_some_and(|f| f.name == fname)
+                                )
+                            {
+                                Some(args[1])
+                            } else {
+                                None
+                            }
+                        } else if fname.starts_with("dx.op.waveReadLaneAt.")
+                            && args.len() >= 3
+                            && is_lane_index(self, args[2])
+                        {
+                            // waveReadLaneAt(x, waveGetLaneIndex()) -> x
+                            Some(args[1])
+                        } else if fname == "dx.op.binary.f32" && args.len() >= 3 {
+                            match self.int_value(args[0]) {
+                                // FMax(Saturate(x), +0.0) -> Saturate(x)
+                                Some(35) => {
+                                    if is_saturate_f32(self, args[1]) && self.float_value_bits(args[2]) == Some(0x0000_0000) {
+                                        Some(args[1])
+                                    } else if is_saturate_f32(self, args[2]) && self.float_value_bits(args[1]) == Some(0x0000_0000) {
+                                        Some(args[2])
+                                    } else {
+                                        None
+                                    }
+                                }
+                                // FMin(Saturate(x), 1.0) -> Saturate(x)
+                                Some(36) => {
+                                    if is_saturate_f32(self, args[1]) && self.float_value_bits(args[2]) == Some(0x3F80_0000) {
+                                        Some(args[1])
+                                    } else if is_saturate_f32(self, args[2]) && self.float_value_bits(args[1]) == Some(0x3F80_0000) {
+                                        Some(args[2])
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(r) = replacement {
+                    rep[i] = Some(r);
+                }
+            }
+        }
+        for (i, ty) in zero_consts {
+            rep[i] = Some(self.int_const(ty, 0));
+        }
+        self.apply_rep(&rep)
+    }
+
     /// Removes dead pure instructions (and safe pure intrinsic calls when `wave_reduce`) from block bodies.
     fn dce_ext(&mut self, wave_reduce: bool) -> bool {
         let mut changed = false;
@@ -5455,6 +6165,614 @@ mod tests {
         let mut val_dxil = Validator::load(Some(&path)).expect("load dxil.dll");
         let mut dxil = s.finish();
         val_dxil.validate(&mut dxil).expect("shadow/LDS FP32-protected DXIL must validate");
+    }
+
+    #[test]
+    fn re_slice1_switches_and_cache_key() {
+        assert!(crate::SWITCHES.contains(&"LARP_RE_SLICE1"));
+        assert!(crate::SWITCHES.contains(&"LARP_RT_SKIP_PROCEDURAL"));
+        assert!(crate::SWITCHES.contains(&"LARP_SHADER_LEGACY_MUL_EXACT"));
+
+        use crate::emit::parse_re_slice1_switch;
+        assert!(parse_re_slice1_switch(None, None));
+        assert!(parse_re_slice1_switch(Some("1"), None));
+        assert!(!parse_re_slice1_switch(Some("0"), None));
+        assert!(!parse_re_slice1_switch(Some("off"), Some("1")));
+        assert!(!parse_re_slice1_switch(Some("1"), Some("0")));
+        assert!(!parse_re_slice1_switch(None, Some("false")));
+    }
+
+    #[test]
+    fn re_slice1_exact_legacy_mul_const_semantics_and_guards() {
+        // 1) Mathematical IEEE-754 equivalence check for finite non-zero K across special inputs:
+        //    0 * K, -0 * K, NaN * K, +Inf * K, -Inf * K.
+        let legacy_mul_eval = |a: f32, b: f32| -> f32 {
+            if a == 0.0 || b == 0.0 {
+                0.0_f32
+            } else {
+                a * b
+            }
+        };
+        for &k in &[2.5_f32, -0.25_f32, 1e-20_f32, 1e20_f32] {
+            assert!(k.is_finite() && k != 0.0);
+            assert_eq!(0.0_f32 * k, legacy_mul_eval(0.0, k));
+            assert_eq!((-0.0_f32) * k, legacy_mul_eval(-0.0, k));
+            assert!((f32::NAN * k).is_nan() && legacy_mul_eval(f32::NAN, k).is_nan());
+            assert_eq!((f32::INFINITY * k).to_bits(), legacy_mul_eval(f32::INFINITY, k).to_bits());
+            assert_eq!(
+                (f32::NEG_INFINITY * k).to_bits(),
+                legacy_mul_eval(f32::NEG_INFINITY, k).to_bits()
+            );
+        }
+        // K = 0.0 must NOT be relaxed: Inf * 0.0 is NaN under plain fmul, whereas legacy_mul gives +0.0.
+        assert!((f32::INFINITY * 0.0_f32).is_nan());
+        assert_eq!(legacy_mul_eval(f32::INFINITY, 0.0_f32).to_bits(), 0);
+
+        // 2) Direct IR unit test of simplify_exact_legacy_mul_const() covering:
+        //    - x * K (finite != 0, safe consumer) -> eliminated
+        //    - K * x (commuted, negative finite != 0, safe consumer) -> eliminated
+        //    - x * 0.0 (K = 0) -> untouched
+        //    - x * -0.0 (K = -0) -> untouched
+        //    - x * NaN / x * Inf -> untouched
+        //    - x * y (two variables) -> untouched
+        //    - x * K fed into Bitcast or Rcp (observes sign of -0.0) -> preserved
+        let mut s_ir = Shader::new(true);
+        let entry = s_ir.entry;
+        let f32t = s_ir.t.f32;
+        let i32t = s_ir.t.i32;
+        let k0 = s_ir.m.i32(0);
+        let k0_8 = s_ir.m.i8(0);
+        let k1_8 = s_ir.m.i8(1);
+        let vx = s_ir.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, k0_8, k0]);
+        let vy = s_ir.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, k1_8, k0]);
+
+        let f_pos0 = s_ir.m.f32(0);
+        let f_neg0 = s_ir.m.f32(0x8000_0000);
+        let f_k_pos = s_ir.m.f32(2.5_f32.to_bits());
+        let f_k_neg = s_ir.m.f32((-0.5_f32).to_bits());
+        let f_nan = s_ir.m.f32(f32::NAN.to_bits());
+        let f_inf = s_ir.m.f32(f32::INFINITY.to_bits());
+
+        let make_lmul = |s: &mut Shader, a: V, b: V| -> V {
+            let mul = s.m.bin(entry, Bin::Mul, a, b);
+            let az = s.m.cmp(entry, pred::OEQ, a, f_pos0);
+            let bz = s.m.cmp(entry, pred::OEQ, b, f_pos0);
+            let z = s.m.bin(entry, Bin::Or, az, bz);
+            s.m.select(entry, z, f_pos0, mul)
+        };
+
+        // (a) Safe finite non-zero constants (both operand orders) -> should simplify (2 removed).
+        let s_const_rhs = make_lmul(&mut s_ir, vx, f_k_pos);
+        let s_const_lhs = make_lmul(&mut s_ir, f_k_neg, vy);
+        let safe_sum = s_ir.m.bin(entry, Bin::Add, s_const_rhs, s_const_lhs);
+
+        // (b) Must NOT be touched: K = +0.0, K = -0.0, K = NaN, K = Inf, variable x * y (5 kept).
+        let s_k0 = make_lmul(&mut s_ir, vx, f_pos0);
+        let s_kn0 = make_lmul(&mut s_ir, vx, f_neg0);
+        let s_knan = make_lmul(&mut s_ir, vx, f_nan);
+        let s_kinf = make_lmul(&mut s_ir, vx, f_inf);
+        let s_vars = make_lmul(&mut s_ir, vx, vy);
+
+        // (c) Sign-of-zero-sensitive consumers: Bitcast and Rcp (2 kept).
+        let s_bitcast = make_lmul(&mut s_ir, vx, f_k_pos);
+        let bc = s_ir.m.cast(entry, Cast::Bitcast, s_bitcast, i32t);
+        let bc_f = s_ir.m.cast(entry, Cast::SiToFp, bc, f32t);
+        let s_rcp = make_lmul(&mut s_ir, vy, f_k_neg);
+        let rcp = s_ir.op(entry, "unary.f32", super::super::Attr::ReadNone, f32t, 23, &[s_rcp]);
+
+        // Keep every test value live via a side-effecting storeOutput sink.
+        let mut acc = safe_sum;
+        for v in [s_k0, s_kn0, s_knan, s_kinf, s_vars, bc_f, rcp] {
+            acc = s_ir.m.bin(entry, Bin::Add, acc, v);
+        }
+        s_ir.op(entry, "storeOutput.f32", super::super::Attr::NoUnwind, s_ir.t.void, 5, &[k0, k0, k0_8, acc]);
+        s_ir.m.terminate(entry, Term::Ret);
+
+        let count_selects = |m: &Module| -> usize {
+            m.blocks[0]
+                .body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+                .count()
+        };
+        assert_eq!(count_selects(&s_ir.m), 9);
+        assert!(s_ir.m.simplify_exact_legacy_mul_const());
+        s_ir.m.dce_ext(false);
+        assert_eq!(
+            count_selects(&s_ir.m),
+            7,
+            "exactly the 2 safe finite non-zero const legacy_muls should be simplified; K=0/-0/NaN/Inf, x*y, bitcast, and rcp must stay"
+        );
+
+        // 3) Full DXIL pipeline validation with legacy_mul_exact=true vs false (fast_math=false).
+        let build_ps = |legacy_mul_exact: bool| -> Shader {
+            let mut s = Shader::new(true);
+            s.inputs.push(crate::emit::container::SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            s.outputs.push(crate::emit::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            let entry = s.entry;
+            let k0 = s.m.i32(0);
+            let ku = s.m.undef(s.t.i32);
+            let k0_8 = s.m.i8(0);
+            let k1_8 = s.m.i8(1);
+            let f32t = s.t.f32;
+            let f0 = s.m.f32(0);
+            let fk = s.m.f32(3.0_f32.to_bits());
+            let in0 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, k0_8, ku]);
+            let in1 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, k1_8, ku]);
+            let make = |s: &mut Shader, a: V, b: V| -> V {
+                let mul = s.m.bin(entry, Bin::Mul, a, b);
+                let az = s.m.cmp(entry, pred::OEQ, a, f0);
+                let bz = s.m.cmp(entry, pred::OEQ, b, f0);
+                let z = s.m.bin(entry, Bin::Or, az, bz);
+                s.m.select(entry, z, f0, mul)
+            };
+            let c_const = make(&mut s, in0, fk);
+            let c_var = make(&mut s, in0, in1);
+            let out = s.m.bin(entry, Bin::Add, c_const, c_var);
+            for c in 0..4u8 {
+                let cu8 = s.m.i8(c);
+                s.op(entry, "storeOutput.f32", super::super::Attr::NoUnwind, s.t.void, 5, &[k0, k0, cu8, out]);
+            }
+            s.m.terminate(entry, Term::Ret);
+            s.m.optimise_ext_pipeline(
+                crate::emit::opt_ext_bits::SAFE_DEFAULT,
+                Some(32),
+                false,
+                false,
+                false,
+                true,
+                legacy_mul_exact,
+                false,
+                false,
+                &[],
+            );
+            s
+        };
+
+        let s_off = build_ps(false);
+        let s_on = build_ps(true);
+        let count_lmul = |s: &Shader| -> usize {
+            s.m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        s.m.insts[id as usize].op,
+                        Op::Select(_, z, V::Inst(_)) if s.m.float_value_bits(z) == Some(0)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_lmul(&s_off), 2, "with legacy_mul_exact=false both selects remain");
+        assert_eq!(count_lmul(&s_on), 1, "with legacy_mul_exact=true only variable x*y remains");
+
+        let path = Validator::default_path().expect("dxil.dll expected on Windows host");
+        let mut val_dxil = Validator::load(Some(&path)).expect("load dxil.dll");
+        let mut dxil = s_on.finish();
+        val_dxil.validate(&mut dxil).expect("Slice #1 exact legacy_mul DXIL must validate");
+    }
+
+    #[test]
+    fn re_slice6_switches_and_cache_key() {
+        assert!(crate::emit::parse_re_slice6_switch(None, None));
+        assert!(crate::emit::parse_re_slice6_switch(Some("1"), Some("1")));
+        assert!(!crate::emit::parse_re_slice6_switch(Some("0"), None));
+        assert!(!crate::emit::parse_re_slice6_switch(Some("off"), Some("1")));
+        assert!(!crate::emit::parse_re_slice6_switch(Some("1"), Some("0")));
+        assert!(!crate::emit::parse_re_slice6_switch(None, Some("false")));
+        assert!(crate::SWITCHES.contains(&"LARP_RE_SLICE6"));
+        assert!(crate::SWITCHES.contains(&"LARP_SHADER_MED3_EXACT"));
+    }
+
+    #[test]
+    fn re_slice6_exact_med3_saturate_semantics_and_dxil_validator() {
+        // 1) Exhaustive IEEE-754 semantic equivalence check across NaN, -0.0, +0.0, +/-Inf, <0, 0..1, >1.
+        let min_num = |a: f32, b: f32| -> f32 {
+            if a.is_nan() {
+                b
+            } else if b.is_nan() {
+                a
+            } else if a < b {
+                a
+            } else {
+                b
+            }
+        };
+        let max_num = |a: f32, b: f32| -> f32 {
+            if a.is_nan() {
+                b
+            } else if b.is_nan() {
+                a
+            } else if a > b {
+                a
+            } else {
+                b
+            }
+        };
+        let gcn_med3 = |a: f32, b: f32, c: f32| -> f32 {
+            let lo = min_num(a, b);
+            let hi = max_num(a, b);
+            let t = min_num(hi, c);
+            let median = max_num(lo, t);
+            let least = min_num(lo, c);
+            if a.is_nan() || b.is_nan() || c.is_nan() { least } else { median }
+        };
+        let dxil_saturate = |x: f32| -> f32 {
+            if x.is_nan() || x <= 0.0 {
+                0.0
+            } else if x >= 1.0 {
+                1.0
+            } else {
+                x
+            }
+        };
+        let test_vals = [
+            f32::NAN,
+            -0.0f32,
+            0.0f32,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -2.5f32,
+            0.25f32,
+            0.5f32,
+            1.0f32,
+            3.5f32,
+        ];
+        for &x in &test_vals {
+            // [0.0, 1.0]: gcn_med3 == dxil_saturate == FMin(FMax(x, 0.0), 1.0)
+            let m01 = gcn_med3(x, 0.0, 1.0);
+            let sat = dxil_saturate(x);
+            let clamp01 = min_num(max_num(x, 0.0), 1.0);
+            assert_eq!(m01, sat, "med3(x,0,1) vs saturate failed for x={x:?}");
+            assert_eq!(m01, clamp01, "med3(x,0,1) vs FMin(FMax) failed for x={x:?}");
+            // [-1.0, 2.0]: gcn_med3 == FMin(FMax(x, -1.0), 2.0) (including NaN -> -1.0)
+            let m_gen = gcn_med3(x, -1.0, 2.0);
+            let clamp_gen = min_num(max_num(x, -1.0), 2.0);
+            assert_eq!(m_gen, clamp_gen, "med3(x,-1,2) vs FMin(FMax) failed for x={x:?}");
+        }
+
+        // 2) Full DXIL pipeline test with med3_exact=true vs false (fast_math=false).
+        let emit_med3 = |s: &mut Shader, entry: usize, a: V, b: V, third: V| -> V {
+            let f32t = s.t.f32;
+            let lo = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 36, &[a, b]);
+            let hi = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 35, &[a, b]);
+            let t = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 36, &[hi, third]);
+            let median = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 35, &[lo, t]);
+            let least = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 36, &[lo, third]);
+            let is_nan = |s: &mut Shader, v: V| -> V {
+                let bits = s.m.cast(entry, Cast::Bitcast, v, s.t.i32);
+                let mask = s.m.i32(0x7FFF_FFFF);
+                let abs = s.m.bin(entry, Bin::And, bits, mask);
+                let inf = s.m.i32(0x7F80_0000);
+                s.m.cmp(entry, pred::IUGT, abs, inf)
+            };
+            let na = is_nan(s, a);
+            let nb = is_nan(s, b);
+            let n3 = is_nan(s, third);
+            let nab = s.m.bin(entry, Bin::Or, na, nb);
+            let nan = s.m.bin(entry, Bin::Or, nab, n3);
+            s.m.select(entry, nan, least, median)
+        };
+
+        let build_ps = |med3_exact: bool| -> Shader {
+            let mut s = Shader::new(true);
+            s.inputs.push(crate::emit::container::SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            s.outputs.push(crate::emit::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            let entry = s.entry;
+            let k0 = s.m.i32(0);
+            let f32t = s.t.f32;
+            let undef = s.m.undef(s.t.i32);
+            let c0_8 = s.m.i8(0);
+            let c1_8 = s.m.i8(1);
+            let c2_8 = s.m.i8(2);
+            let in0 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c0_8, undef]);
+            let in1 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c1_8, undef]);
+            let in2 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c2_8, undef]);
+            let zero = s.m.f32(0.0f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let neg1 = s.m.f32((-1.0f32).to_bits());
+            let two = s.m.f32(2.0f32.to_bits());
+
+            // Case A: med3(in0, 0.0, 1.0) -> collapses to 1 Saturate(in0).
+            let r0 = emit_med3(&mut s, entry, in0, zero, one);
+            // Case B: med3(in1, -1.0, 2.0) -> collapses to 2 ops FMin(FMax(in1, -1.0), 2.0).
+            let r1 = emit_med3(&mut s, entry, in1, neg1, two);
+            // Case C: bare FMax(FMin(in2, 1.0), 0.0) -> MUST NOT collapse to Saturate (NaN -> 1.0 != 0.0).
+            let min_c = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 36, &[in2, one]);
+            let r2 = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 35, &[min_c, zero]);
+            // Case D: 3-variable med3(in0, in1, in2) -> MUST NOT collapse.
+            let r3 = emit_med3(&mut s, entry, in0, in1, in2);
+
+            for (c, v) in [r0, r1, r2, r3].into_iter().enumerate() {
+                let cu8 = s.m.i8(c as u8);
+                s.op(entry, "storeOutput.f32", super::super::Attr::NoUnwind, s.t.void, 5, &[k0, k0, cu8, v]);
+            }
+            s.m.terminate(entry, Term::Ret);
+            s.m.optimise_ext_pipeline(
+                crate::emit::opt_ext_bits::SAFE_DEFAULT,
+                Some(32),
+                false,
+                false,
+                false,
+                true,
+                true,
+                med3_exact,
+                false,
+                &[],
+            );
+            s
+        };
+
+        let s_off = build_ps(false);
+        let s_on = build_ps(true);
+        let count_selects = |s: &Shader| -> usize {
+            s.m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
+                .count()
+        };
+        let count_saturate = |s: &Shader| -> usize {
+            s.m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        s.m.insts[id as usize].op,
+                        Op::Call(fid, ref args)
+                            if s.m.funcs[fid as usize].name == "dx.op.unary.f32"
+                                && args.first().and_then(|&a| s.m.int_value(a)) == Some(7)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_selects(&s_off), 3, "with med3_exact=false all 3 med3 selects remain");
+        assert_eq!(count_saturate(&s_off), 0, "with med3_exact=false no Saturate is synthesized");
+        assert_eq!(count_selects(&s_on), 1, "with med3_exact=true only 3-var med3 select remains");
+        assert_eq!(count_saturate(&s_on), 1, "with med3_exact=true only Case A collapses to Saturate (Case C protected)");
+
+        let path = Validator::default_path().expect("dxil.dll expected on Windows host");
+        let mut val_dxil = Validator::load(Some(&path)).expect("load dxil.dll");
+        let mut dxil = s_on.finish();
+        val_dxil.validate(&mut dxil).expect("Slice #6 exact med3/saturate DXIL must validate");
+    }
+
+    #[test]
+    fn discard_dead_selects_handles_inverted_alive_mask_and_dedups_discards() {
+        let mut s = Shader::new(true);
+        s.inputs.push(crate::emit::container::SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        });
+        s.outputs.push(crate::emit::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        });
+        let entry = s.entry;
+        let k0 = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let f32t = s.t.f32;
+        let c0_8 = s.m.i8(0);
+        let c1_8 = s.m.i8(1);
+        let c2_8 = s.m.i8(2);
+        let in0 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c0_8, undef]);
+        let in1 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c1_8, undef]);
+        let in2 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c2_8, undef]);
+        let half = s.m.f32(0.5f32.to_bits());
+        // alive = (in0 >= 0.5)
+        let alive = s.m.cmp(entry, pred::OGE, in0, half);
+        // RAGE G-Buffer pattern: select(alive, live_val, dead_val) followed by discard(xor(alive, true))
+        let sel1 = s.m.select(entry, alive, in1, in2);
+        let sel2 = s.m.select(entry, alive, in2, in1);
+        let k_true = s.m.bool(true);
+        let kill = s.m.bin(entry, Bin::Xor, alive, k_true);
+        // Emit 3 duplicate discards with identical condition (as in 6539386abadf88c7 epilogue).
+        s.op(entry, "discard", super::super::Attr::NoUnwind, s.t.void, 82, &[kill]);
+        s.op(entry, "discard", super::super::Attr::NoUnwind, s.t.void, 82, &[kill]);
+        s.op(entry, "discard", super::super::Attr::NoUnwind, s.t.void, 82, &[kill]);
+        for (c, v) in [sel1, sel2, in0, in1].into_iter().enumerate() {
+            let cu8 = s.m.i8(c as u8);
+            s.op(entry, "storeOutput.f32", super::super::Attr::NoUnwind, s.t.void, 5, &[k0, k0, cu8, v]);
+        }
+        s.m.terminate(entry, Term::Ret);
+        s.m.optimise_ext_pipeline(
+            crate::emit::opt_ext_bits::SAFE_DEFAULT,
+            Some(32),
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            &[],
+        );
+
+        let selects = s.m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        let discards = s.m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    s.m.insts[id as usize].op,
+                    Op::Call(fid, _) if s.m.funcs[fid as usize].name == "dx.op.discard"
+                )
+            })
+            .count();
+        assert_eq!(selects, 0, "both select(alive, live, dead) must fold away before discard(!alive)");
+        assert_eq!(discards, 1, "3 identical dx.op.discard calls in the same block must deduplicate to 1");
+
+        let path = Validator::default_path().expect("dxil.dll expected on Windows host");
+        let mut val_dxil = Validator::load(Some(&path)).expect("load dxil.dll");
+        let mut dxil = s.finish();
+        val_dxil.validate(&mut dxil).expect("inverted discard dead-select DXIL must validate");
+    }
+
+    #[test]
+    fn re_slice10_dxil_switch_and_identities_with_validator() {
+        assert!(crate::emit::parse_re_slice10_dxil(None));
+        assert!(crate::emit::parse_re_slice10_dxil(Some("1")));
+        assert!(!crate::emit::parse_re_slice10_dxil(Some("0")));
+        assert!(!crate::emit::parse_re_slice10_dxil(Some("off")));
+        assert!(crate::SWITCHES.contains(&"LARP_RE_SLICE10_DXIL"));
+
+        let build = |slice10: bool| -> Shader {
+            let mut s = Shader::new(true);
+            s.flags |= crate::emit::shader::flags::WAVE_OPS;
+            s.inputs.push(crate::emit::container::SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            s.outputs.push(crate::emit::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            let entry = s.entry;
+            let k0 = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let f32t = s.t.f32;
+            let i32t = s.t.i32;
+            let c0_8 = s.m.i8(0);
+            let in0 = s.op(entry, "loadInput.f32", super::super::Attr::ReadNone, f32t, 4, &[k0, k0, c0_8, undef]);
+            let sat = s.op(entry, "unary.f32", super::super::Attr::ReadNone, f32t, 7, &[in0]);
+            let zero = s.m.f32(0.0f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            // Redundant FMax(Saturate(in0), +0.0) and FMin(..., 1.0) -> Saturate(in0)
+            let clamped0 = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 35, &[sat, zero]);
+            let clamped1 = s.op(entry, "binary.f32", super::super::Attr::ReadNone, f32t, 36, &[clamped0, one]);
+            // Wave32 lane index & 31 -> lane index; waveReadLaneAt(in0, lane) -> in0
+            let lane = s.op(entry, "waveGetLaneIndex", super::super::Attr::NoUnwind, i32t, 113, &[]);
+            let k31 = s.m.i32(31);
+            let lane_masked = s.m.bin(entry, Bin::And, lane, k31);
+            let self_read = s.op(entry, "waveReadLaneAt.f32", super::super::Attr::NoUnwind, f32t, 117, &[in0, lane_masked]);
+            // Nested waveReadLaneFirst(waveReadLaneFirst(in0)) -> single waveReadLaneFirst
+            let f1 = s.op(entry, "waveReadLaneFirst.f32", super::super::Attr::NoUnwind, f32t, 118, &[in0]);
+            let f2 = s.op(entry, "waveReadLaneFirst.f32", super::super::Attr::NoUnwind, f32t, 118, &[f1]);
+
+            for (c, v) in [clamped1, self_read, f2, sat].into_iter().enumerate() {
+                let cu8 = s.m.i8(c as u8);
+                s.op(entry, "storeOutput.f32", super::super::Attr::NoUnwind, s.t.void, 5, &[k0, k0, cu8, v]);
+            }
+            s.m.terminate(entry, Term::Ret);
+            s.m.optimise_ext_pipeline(
+                crate::emit::opt_ext_bits::SAFE_DEFAULT,
+                Some(32),
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                slice10,
+                &[],
+            );
+            s
+        };
+
+        let count_op = |s: &Shader, name: &str| -> usize {
+            s.m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        s.m.insts[id as usize].op,
+                        Op::Call(fid, _) if s.m.funcs[fid as usize].name == name
+                    )
+                })
+                .count()
+        };
+        let s_off = build(false);
+        let s_on = build(true);
+        assert_eq!(count_op(&s_off, "dx.op.binary.f32"), 2);
+        assert_eq!(count_op(&s_off, "dx.op.waveReadLaneAt.f32"), 1);
+        assert_eq!(count_op(&s_on, "dx.op.binary.f32"), 0, "FMax/FMin around Saturate must fold away");
+        assert_eq!(count_op(&s_on, "dx.op.waveReadLaneAt.f32"), 0, "waveReadLaneAt(x, lane) must fold to x");
+        assert_eq!(count_op(&s_on, "dx.op.waveReadLaneFirst.f32"), 1, "nested waveReadLaneFirst must collapse");
+
+        let path = Validator::default_path().expect("dxil.dll expected on Windows host");
+        let mut val_dxil = Validator::load(Some(&path)).expect("load dxil.dll");
+        let mut dxil = s_on.finish();
+        val_dxil.validate(&mut dxil).expect("Slice #10 DXIL must validate");
     }
 }
 

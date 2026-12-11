@@ -2139,9 +2139,57 @@ pub(crate) fn is_resource(this: This) -> bool {
     !this.is_null() && unsafe { (*this).table() } == RESOURCE_FUNCTIONS.0.as_ptr()
 }
 
-/// The host's description of the texture the title describes with `desc`:
-/// what [`host_texture`] makes it with.
-fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+/// Parses an env-var boolean (`0`/`false`/`no`/`off` -> `false`, anything else -> `true`).
+#[inline]
+fn parse_env_bool(v: &str) -> bool {
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+}
+
+#[inline]
+fn lote1_with(lote1: Option<&str>) -> bool {
+    lote1.map(parse_env_bool).unwrap_or(true)
+}
+
+#[inline]
+fn dcc_opt_with(lote1: bool, dcc: Option<&str>) -> bool {
+    lote1 && dcc.map(parse_env_bool).unwrap_or(true)
+}
+
+/// Master switch for GPU Lote 1 optimizations (`LARP_LOTE1`, enabled by default;
+/// set to `0` to disable both DCC resource flag tightening and async static BLAS compaction).
+pub(crate) fn lote1_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = lote1_with(std::env::var("LARP_LOTE1").ok().as_deref());
+        tracing::info!(enabled, "LARP_LOTE1: GPU Lote 1 (DCC + static BLAS compaction)");
+        enabled
+    })
+}
+
+/// Whether Lote 1 lossless DCC / Fast-Clear tightening for textures is enabled
+/// (`LARP_DCC_OPT`, enabled by default unless `LARP_LOTE1=0` or `LARP_DCC_OPT=0`).
+pub(crate) fn dcc_opt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = dcc_opt_with(lote1_enabled(), std::env::var("LARP_DCC_OPT").ok().as_deref());
+        tracing::info!(enabled, "LARP_DCC_OPT: lossless RT/MSAA DCC flag tightening");
+        enabled
+    })
+}
+
+/// Pure translation from a console [`ResourceDesc`] to the host texture description.
+///
+/// DCC safety invariants:
+/// - Strips `ALLOW_SIMULTANEOUS_ACCESS` (`0x20`), `ALLOW_CROSS_ADAPTER` (`0x10`), and
+///   console-only flags above bit 3 (`PC_FLAGS = 0xf`).
+/// - Strips `ALLOW_UNORDERED_ACCESS` (`0x4`) from depth targets (routed to a colour [`Twin`]).
+/// - When `dcc_opt` is true, strips `ALLOW_UNORDERED_ACCESS` from multisampled (`sample_count > 1`)
+///   targets (D3D12 forbids MSAA UAVs; preserves MSAA DCC/FMASK compression).
+/// - Single-sample color targets with `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` intentionally
+///   retain `ALLOW_UNORDERED_ACCESS` because host copies are created lazily on first use and
+///   alias-pool members (`crate::poolheap`) freeze their `D3D12_RESOURCE_DESC` at creation time;
+///   stripping it speculatively would break subsequent `CreateUnorderedAccessView` calls.
+fn sanitize_host_desc(desc: &ResourceDesc, dcc_opt: bool) -> ResourceDesc {
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     let mut d = *desc;
     d.layout = 0;
@@ -2153,7 +2201,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     // twin instead ([`Twin`]).
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    if d.flags & DEPTH != 0 {
+    if d.flags & DEPTH != 0 || (dcc_opt && d.sample_count > 1) {
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
@@ -2173,6 +2221,30 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
         d.format = family(d.format);
     }
     d
+}
+
+#[inline]
+fn translate_clear_format(host_flags: u32, raw_format: u32, dcc_opt: bool) -> Option<u32> {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if dcc_opt && (host_flags & (TARGET | DEPTH)) == 0 {
+        return None;
+    }
+    let mut f = pc_format(raw_format);
+    if host_flags & (TARGET | UNORDERED) != 0 {
+        f = target_format(f);
+    }
+    if dcc_opt && f == 0 {
+        return None;
+    }
+    Some(f)
+}
+
+/// The host's description of the texture the title describes with `desc`:
+/// what [`host_texture`] makes it with.
+fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+    sanitize_host_desc(desc, dcc_opt_enabled())
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -2200,8 +2272,8 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
-    const TARGET: u32 = 1;
+    let dcc_opt = dcc_opt_enabled();
+    let d = sanitize_host_desc(desc, dcc_opt);
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
     if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
@@ -2212,12 +2284,11 @@ fn host_texture(
     let clear_value = (!clear.is_null()).then(|| {
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
-        value[0] = pc_format(value[0]);
-        if d.flags & (TARGET | UNORDERED) != 0 {
-            value[0] = target_format(value[0]);
-        }
-        value
-    });
+        translate_clear_format(d.flags, value[0], dcc_opt).map(|fmt| {
+            value[0] = fmt;
+            value
+        })
+    }).flatten();
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -3388,3 +3459,72 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tex(flags: u32, format: u32, sample_count: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count,
+            sample_quality: 0,
+            layout: 0x100,
+            flags,
+        }
+    }
+
+    #[test]
+    fn lote1_and_dcc_opt_precedence() {
+        assert!(lote1_with(None));
+        assert!(lote1_with(Some("1")));
+        assert!(!lote1_with(Some("0")));
+        assert!(!lote1_with(Some("off")));
+
+        assert!(dcc_opt_with(true, None));
+        assert!(!dcc_opt_with(true, Some("0")));
+        assert!(!dcc_opt_with(true, Some("false")));
+        // Master LARP_LOTE1=0 disables DCC opt even if LARP_DCC_OPT=1.
+        assert!(!dcc_opt_with(false, Some("1")));
+    }
+
+    #[test]
+    fn sanitize_host_desc_preserves_dcc_and_protects_uav_passes() {
+        // Strips ALLOW_SIMULTANEOUS_ACCESS (0x20), ALLOW_CROSS_ADAPTER (0x10), and console bits.
+        let sim = sample_tex(0x1 | 0x20 | 0x10 | 0x1000, 28, 1);
+        let host_sim = sanitize_host_desc(&sim, true);
+        assert_eq!(host_sim.flags, 0x1);
+        assert_eq!(host_sim.format, 28);
+
+        // Strips UNORDERED (0x4) on depth targets.
+        let depth_uav = sample_tex(0x2 | 0x4, 40, 1);
+        let host_depth = sanitize_host_desc(&depth_uav, true);
+        assert_eq!(host_depth.flags, 0x2);
+        assert_eq!(host_depth.format, 39); // R32_TYPELESS when SRV allowed
+
+        // Strips invalid UNORDERED (0x4) on MSAA render targets when dcc_opt is enabled.
+        let msaa_uav = sample_tex(0x1 | 0x4, 28, 4);
+        assert_eq!(sanitize_host_desc(&msaa_uav, true).flags, 0x1);
+        assert_eq!(sanitize_host_desc(&msaa_uav, false).flags, 0x1 | 0x4);
+
+        // Single-sample color RT + UAV keeps UNORDERED safely so late UAVs never drop writes.
+        let rt_uav = sample_tex(0x1 | 0x4, 10, 1);
+        assert_eq!(sanitize_host_desc(&rt_uav, true).flags, 0x1 | 0x4);
+    }
+
+    #[test]
+    fn validate_clear_format_guards_non_targets() {
+        assert_eq!(translate_clear_format(0x1, 28, true), Some(28));
+        assert_eq!(translate_clear_format(0x2, 118, true), Some(45));
+        assert_eq!(translate_clear_format(0x4, 28, true), None);
+        assert_eq!(translate_clear_format(0x1, 0, true), None);
+        // When dcc_opt=false, legacy behavior preserves non-zero clear formats.
+        assert_eq!(translate_clear_format(0x4, 28, false), Some(28));
+    }
+}

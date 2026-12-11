@@ -41,6 +41,7 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+parking_lot = "0.12"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -68,9 +69,10 @@ opt-level = 3
 codegen-units = 1
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-# No target-cpu=native so the binary stays 100% portable across x86-64 CPUs.
-lto = "thin"
+# `larp-gpu`, and full cross-crate optimization maximizes inlining across
+# `larp-hle` -> `larp-gpu` -> `larp-shader` -> `larp-formats`.
+# Target ISA (`x86-64-v3`) is passed via `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
+lto = "fat"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

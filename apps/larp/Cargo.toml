@@ -21,7 +21,16 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+mimalloc = "0.1"
+parking_lot.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

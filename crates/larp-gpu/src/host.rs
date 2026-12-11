@@ -5044,6 +5044,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    crate::coalesce::flush(crate::coalesce::FlushReason::ValueWait);
     let (address, bytes) = wait.place();
     {
         let line = line();
@@ -5099,6 +5100,7 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    crate::coalesce::flush(crate::coalesce::FlushReason::Settle);
     let Some(host) = host() else {
         return;
     };
@@ -6103,7 +6105,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.copy.base_offset(),
                     len: send.len,
                 })
                 .collect();
@@ -10534,6 +10536,25 @@ impl HostList {
         self.deferred().ends_at_write
     }
 
+    /// Synchronization traits of this list for Vertical Slice #4 submission
+    /// coalescing (`crate::coalesce`): bottom-of-pipe writes/queries/timestamps,
+    /// CPU readbacks/open write locks/`Step::Run`, or cross-queue setup syncs.
+    pub(crate) fn submission_traits(&self) -> crate::coalesce::SubmissionTraits {
+        let d = self.deferred();
+        let has_writes_or_queries = !d.writes.is_empty() || d.ends_at_write;
+        let has_readback = !d.backs.is_empty()
+            || !d.readbacks.is_empty()
+            || !d.open_uses.is_empty()
+            || d.copies.iter().any(|s| matches!(s, Step::Run(_)));
+        drop(d);
+        let has_sync_barrier = self.repeat().syncs;
+        crate::coalesce::SubmissionTraits {
+            has_writes_or_queries,
+            has_readback,
+            has_sync_barrier,
+        }
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
@@ -12537,6 +12558,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::coalesce::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]

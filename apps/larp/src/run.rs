@@ -160,6 +160,7 @@ pub fn run(
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
+    crate::hooks::dxgi_stream_feedback(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::engine_tuning::audit_mapped_image(image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());

@@ -137,8 +137,7 @@ const LEAVE_WORDS: [&str; LEAVES] = [
 pub(crate) struct Object {
     pub(crate) start: usize,
     pub(crate) len: usize,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    bind: u16,
+    pub(crate) bind: u16,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     mem_flags: u16,
     heap: Heap,

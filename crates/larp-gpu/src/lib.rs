@@ -55,6 +55,7 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 pub mod capture;
+pub mod coalesce;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

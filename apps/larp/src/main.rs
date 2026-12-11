@@ -6,6 +6,7 @@
 mod agility;
 mod census;
 mod copyback;
+mod dxcache_trim;
 mod engine_tuning;
 mod heap_events;
 mod hooks;
@@ -23,6 +24,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
 #[command(

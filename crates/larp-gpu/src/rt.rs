@@ -851,14 +851,38 @@ struct Structure {
     layer_compacted: bool,
 }
 
-/// Whether asynchronous compaction of static BLASes is enabled (`LARP_BLAS_COMPACT`, on by default).
+#[inline]
+fn blas_compact_with(lote1: bool, blas: Option<&str>) -> bool {
+    lote1
+        && blas
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true)
+}
+
+/// Whether asynchronous compaction of static BLASes is enabled (`LARP_BLAS_COMPACT`,
+/// on by default unless `LARP_LOTE1=0` or `LARP_BLAS_COMPACT=0`).
 pub(crate) fn blas_compact_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("LARP_BLAS_COMPACT")
-            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
-            .unwrap_or(true)
+        let enabled = blas_compact_with(
+            crate::resource::lote1_enabled(),
+            std::env::var("LARP_BLAS_COMPACT").ok().as_deref(),
+        );
+        tracing::info!(enabled, "LARP_BLAS_COMPACT: async static BLAS compaction");
+        enabled
     })
+}
+
+/// Ensures `ALLOW_COMPACTION` is enabled for static/immutable BLAS builds (`!top`,
+/// neither `ALLOW_UPDATE` nor `PERFORM_UPDATE`) when `compact_enabled` is true.
+#[inline]
+fn static_blas_compaction_flags(compact_enabled: bool, top: bool, flags: u32) -> u32 {
+    const PERFORM_UPDATE: u32 = 0x20;
+    if compact_enabled && !top && (flags & (FLAG_ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+        flags | ALLOW_COMPACTION
+    } else {
+        flags
+    }
 }
 
 /// Scalable ray-tracing BVH maintenance profile (`LARP_RT_QUALITY=full|balanced|fast`).
@@ -1022,12 +1046,20 @@ fn enqueue_pending_compact(dest: u64, expected_gpu: u64, slot: (Arc<PostBuild>, 
     pending.push(PendingCompact { dest, expected_gpu, slot, built_frame: now_frame, built_started });
 }
 
+#[inline]
+fn should_expire_pending(now_frame: u64, built_frame: u64, gpu_finished: bool, compacted_bytes: u64) -> bool {
+    // Keep compacted-ready items even under burst backlogs; only expire if GPU finished
+    // long ago without writing a valid compacted size, or after a ~20s backstop.
+    (gpu_finished && compacted_bytes == 0 && now_frame > built_frame.saturating_add(300))
+        || now_frame > built_frame.saturating_add(1200)
+}
+
 fn compact_pending(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
     if !blas_compact_enabled() {
         return;
     }
-    const MAX_COMPACTS_PER_CALL: usize = 8;
-    const MAX_BYTES_PER_CALL: u64 = 16 << 20;
+    const MAX_COMPACTS_PER_CALL: usize = 12;
+    const MAX_BYTES_PER_CALL: u64 = 24 << 20;
     let now_frame = crate::frame::current();
     let finished = crate::host::finished();
 
@@ -1040,20 +1072,22 @@ fn compact_pending(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
         let mut kept = Vec::with_capacity(pending.len());
         let mut total_bytes = 0u64;
         for p in pending.drain(..) {
-            if now_frame > p.built_frame + 180 {
+            let gpu_finished = finished >= p.built_started;
+            let compacted_bytes = if now_frame >= p.built_frame.saturating_add(2) && gpu_finished {
+                Structure::qword(&p.slot)
+            } else {
+                0
+            };
+            if compacted_bytes > 0
+                && ready_items.len() < MAX_COMPACTS_PER_CALL
+                && total_bytes < MAX_BYTES_PER_CALL
+            {
+                total_bytes = total_bytes.saturating_add(compacted_bytes);
+                ready_items.push((p, compacted_bytes));
                 continue;
             }
-            if ready_items.len() < MAX_COMPACTS_PER_CALL
-                && total_bytes < MAX_BYTES_PER_CALL
-                && now_frame >= p.built_frame + 2
-                && finished >= p.built_started
-            {
-                let compacted_bytes = Structure::qword(&p.slot);
-                if compacted_bytes > 0 {
-                    total_bytes = total_bytes.saturating_add(compacted_bytes);
-                    ready_items.push((p, compacted_bytes));
-                    continue;
-                }
+            if should_expire_pending(now_frame, p.built_frame, gpu_finished, compacted_bytes) {
+                continue;
             }
             kept.push(p);
         }
@@ -2343,7 +2377,25 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
+            let orig_flags = job.flags;
+            let want_flags = static_blas_compaction_flags(blas_compact_enabled(), job.top, orig_flags);
+            if want_flags != orig_flags {
+                size_job(ready, &mut job);
+                let orig_info = job.info;
+                job.flags = want_flags;
+                size_job(ready, &mut job);
+                let scratch_cap = scratch_range_at(scratches[i as usize], &scratches);
+                let fits_compact = (job.info.ResultDataMaxSizeInBytes <= orig_info.ResultDataMaxSizeInBytes
+                    || range_at(dest).is_some_and(|(_, range, _)| job.info.ResultDataMaxSizeInBytes <= range))
+                    && (job.info.ScratchDataSizeInBytes <= orig_info.ScratchDataSizeInBytes
+                        || scratch_cap.is_some_and(|cap| job.info.ScratchDataSizeInBytes <= cap));
+                if !fits_compact {
+                    job.flags = orig_flags;
+                    job.info = orig_info;
+                }
+            } else {
+                size_job(ready, &mut job);
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -2366,6 +2418,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
     }
     record(list, jobs, false);
+}
+
+/// Pure, side-effect-free capacity query for the title's scratch slice at `at`.
+fn scratch_range_at(at: u64, all: &[u64]) -> Option<u64> {
+    if at == 0 {
+        return None;
+    }
+    let copy = crate::shadow::find(at, 1).filter(|c| c.owned())?;
+    let gpu = copy.gpu(at);
+    if !gpu.is_multiple_of(256) {
+        return None;
+    }
+    let left = copy.left(at);
+    Some(all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left)))
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -2468,9 +2534,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
-            if blas_compact_enabled() && !job.top && (job.flags & 0x1 == 0) {
-                job.flags |= ALLOW_COMPACTION;
-            }
+            job.flags = static_blas_compaction_flags(blas_compact_enabled(), job.top, job.flags);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2965,7 +3029,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = static_blas_compaction_flags(blas_compact_enabled(), h.top, h.flags);
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -5482,5 +5547,34 @@ mod tests {
         assert!(!scratch_pool_fits(9 << 20, 4 << 20, 10, 12));
         // Not yet retired on GPU: rejected.
         assert!(!scratch_pool_fits(4 << 20, 4 << 20, 13, 12));
+    }
+
+    #[test]
+    fn blas_compact_toggle_and_static_flags() {
+        assert!(blas_compact_with(true, None));
+        assert!(blas_compact_with(true, Some("1")));
+        assert!(!blas_compact_with(true, Some("0")));
+        assert!(!blas_compact_with(true, Some("off")));
+        assert!(!blas_compact_with(false, Some("1")));
+
+        // Static non-updatable BLAS gains ALLOW_COMPACTION; TLAS, ALLOW_UPDATE, PERFORM_UPDATE are unchanged.
+        assert_eq!(static_blas_compaction_flags(true, false, 0), ALLOW_COMPACTION);
+        assert_eq!(static_blas_compaction_flags(true, false, FLAG_PREFER_FAST_TRACE), FLAG_PREFER_FAST_TRACE | ALLOW_COMPACTION);
+        assert_eq!(static_blas_compaction_flags(true, true, 0), 0);
+        assert_eq!(static_blas_compaction_flags(true, false, FLAG_ALLOW_UPDATE), FLAG_ALLOW_UPDATE);
+        assert_eq!(static_blas_compaction_flags(true, false, 0x20), 0x20);
+        assert_eq!(static_blas_compaction_flags(false, false, 0), 0);
+    }
+
+    #[test]
+    fn pending_compact_expiry_keeps_backlog_ready_items() {
+        // Ready items (compacted_bytes > 0) stay queued past frame +300 so burst backlogs drain.
+        assert!(!should_expire_pending(500, 100, true, 4096));
+        // Unready items while GPU has not finished wait up to 1200 frames.
+        assert!(!should_expire_pending(500, 100, false, 0));
+        // Unready items whose GPU build finished >= 300 frames ago with 0 size expire cleanly.
+        assert!(should_expire_pending(401, 100, true, 0));
+        // Everything past 1200 frames hits the safety backstop.
+        assert!(should_expire_pending(1301, 100, true, 4096));
     }
 }

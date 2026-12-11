@@ -75,6 +75,20 @@ pub struct Frame {
     pub next: Option<usize>,
 }
 
+/// Parses `LARP_RE_AUDIO_OPT` (Pilar 4: XMA 64-bit bit reader + VLC prefix LUT).
+/// Default ON (`true`); set `0`/`false`/`off`/`no` to roll back to scalar bit-by-bit.
+pub fn parse_audio_opt(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn audio_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_audio_opt(std::env::var("LARP_RE_AUDIO_OPT").ok().as_deref()))
+}
+
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
@@ -83,9 +97,11 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn bit(&mut self) -> Option<u32> {
+    /// Ensures `self.pos` is positioned inside a packet payload (not at a
+    /// packet boundary). Returns `None` if a skipped packet header is out of bounds.
+    #[inline]
+    fn advance_packet_boundary(&mut self) -> Option<()> {
         if self.pos.is_multiple_of(PACKET_BITS) {
-            // Leaving a packet: jump over the other streams' packets.
             let previous = self.pos / PACKET_BITS;
             if previous > 0 {
                 let skip = packet(self.data, previous - 1)?.skip as usize;
@@ -93,6 +109,11 @@ impl Cursor<'_> {
             }
             self.pos += HEADER_BITS;
         }
+        Some(())
+    }
+
+    fn bit(&mut self) -> Option<u32> {
+        self.advance_packet_boundary()?;
         let byte = *self.data.get(self.pos / 8)?;
         let bit = (byte >> (7 - self.pos % 8)) & 1;
         self.pos += 1;
@@ -100,7 +121,97 @@ impl Cursor<'_> {
     }
 
     fn bits(&mut self, n: u32) -> Option<u32> {
-        (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
+        if !audio_opt_enabled() || n == 0 || n > 32 {
+            return (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?));
+        }
+        let mut out = 0u32;
+        let mut left = n as usize;
+        while left > 0 {
+            self.advance_packet_boundary()?;
+            let pkt_end = (self.pos / PACKET_BITS + 1) * PACKET_BITS;
+            let take = left.min(pkt_end - self.pos);
+            let byte = self.pos >> 3;
+            let bit_off = self.pos & 7;
+            let need_bytes = (bit_off + take).div_ceil(8);
+            if byte + need_bytes > self.data.len() {
+                return None;
+            }
+            let chunk = if byte + 8 <= self.data.len() {
+                let raw = u64::from_be_bytes(self.data[byte..byte + 8].try_into().ok()?);
+                ((raw << bit_off) >> (64 - take)) as u32
+            } else {
+                let mut acc = 0u64;
+                for i in 0..need_bytes {
+                    acc = (acc << 8) | u64::from(self.data[byte + i]);
+                }
+                let shift = need_bytes * 8 - bit_off - take;
+                let mask = if take == 32 { u32::MAX } else { (1u32 << take) - 1 };
+                ((acc >> shift) as u32) & mask
+            };
+            out = if take == 32 { chunk } else { (out << take) | chunk };
+            self.pos += take;
+            left -= take;
+        }
+        Some(out)
+    }
+
+    /// Reads `bits` contiguous payload bits (crossing packet boundaries/skips as
+    /// needed) into `out` (MSB-first, zero-initialized) using 64-bit word reads.
+    fn read_bits_into(&mut self, bits: usize, out: &mut [u8]) -> Option<()> {
+        let mut out_bit = 0usize;
+        while out_bit < bits {
+            self.advance_packet_boundary()?;
+            let pkt_end = (self.pos / PACKET_BITS + 1) * PACKET_BITS;
+            let mut span = (bits - out_bit).min(pkt_end - self.pos);
+            // Fast path when both source and destination are byte-aligned.
+            if (self.pos & 7) == 0 && (out_bit & 7) == 0 && span >= 8 {
+                let whole_bytes = span >> 3;
+                let src_byte = self.pos >> 3;
+                let dst_byte = out_bit >> 3;
+                let src = self.data.get(src_byte..src_byte + whole_bytes)?;
+                out[dst_byte..dst_byte + whole_bytes].copy_from_slice(src);
+                self.pos += whole_bytes << 3;
+                out_bit += whole_bytes << 3;
+                span -= whole_bytes << 3;
+            }
+            // Word-level copy: extract up to 56 bits at a time via u64::from_be_bytes.
+            while span > 0 {
+                let take = span.min(56);
+                let src_byte = self.pos >> 3;
+                let src_off = self.pos & 7;
+                let need = (src_off + take).div_ceil(8);
+                if src_byte + need > self.data.len() {
+                    return None;
+                }
+                let val: u64 = if src_byte + 8 <= self.data.len() {
+                    let raw = u64::from_be_bytes(self.data[src_byte..src_byte + 8].try_into().ok()?);
+                    (raw << src_off) >> (64 - take)
+                } else {
+                    let mut acc = 0u64;
+                    for i in 0..need {
+                        acc = (acc << 8) | u64::from(self.data[src_byte + i]);
+                    }
+                    let shift = need * 8 - src_off - take;
+                    (acc >> shift) & ((1u64 << take) - 1)
+                };
+                // Write `take` MSB-first bits into `out` starting at `out_bit`.
+                let mut rem = take;
+                while rem > 0 {
+                    let dst_byte = out_bit >> 3;
+                    let dst_off = out_bit & 7;
+                    let room = (8 - dst_off).min(rem);
+                    let shift_src = rem - room;
+                    let mask = ((1u64 << room) - 1) as u8;
+                    let chunk = ((val >> shift_src) as u8) & mask;
+                    out[dst_byte] |= chunk << (8 - dst_off - room);
+                    out_bit += room;
+                    rem -= room;
+                }
+                self.pos += take;
+                span -= take;
+            }
+        }
+        Some(())
     }
 }
 
@@ -114,8 +225,12 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let mut out = vec![0u8; bits.div_ceil(8)];
     let mut cursor = Cursor { data, pos: start };
-    for i in 0..bits {
-        out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
+    if audio_opt_enabled() {
+        cursor.read_bits_into(bits, &mut out)?;
+    } else {
+        for i in 0..bits {
+            out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
+        }
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
@@ -167,13 +282,35 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
-    fn peek32(&self) -> u32 {
+    #[inline]
+    fn peek32_scalar(&self) -> u32 {
         let mut v = 0u64;
         let byte = self.pos / 8;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
         (v << (24 + self.pos % 8) >> 32) as u32
+    }
+
+    #[inline]
+    fn peek32_fast(&self) -> u32 {
+        let byte = self.pos >> 3;
+        if let Some(slice) = self.data.get(byte..byte + 8) {
+            let word = u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
+            return ((word << (self.pos & 7)) >> 32) as u32;
+        }
+        self.peek32_scalar()
+    }
+
+    #[inline]
+    fn peek32(&self) -> u32 {
+        if audio_opt_enabled() {
+            self.peek32_fast()
+        } else {
+            self.peek32_scalar()
+        }
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -202,30 +339,70 @@ impl Bits<'_> {
     }
 }
 
+/// Prefix LUT width (9 bits = 512 entries) for O(1) Huffman/VLC decode of
+/// short codes; longer codes fall back to `partition_point`.
+const VLC_LUT_BITS: u32 = 9;
+const VLC_LUT_SIZE: usize = 1 << VLC_LUT_BITS;
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// Fast 9-bit prefix table: `(len, symbol)`, where `len == 0` means code > 9 bits.
+    lut: Box<[(u8, i32); VLC_LUT_SIZE]>,
 }
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
+        let mut lut = Box::new([(0u8, 0i32); VLC_LUT_SIZE]);
         for (symbol, len) in entries {
-            codes.push((code as u32, len, symbol));
+            let c32 = code as u32;
+            codes.push((c32, len, symbol));
+            if u32::from(len) <= VLC_LUT_BITS {
+                let prefix = (c32 >> (32 - VLC_LUT_BITS)) as usize;
+                let fill = 1usize << (VLC_LUT_BITS - u32::from(len));
+                for slot in &mut lut[prefix..prefix + fill] {
+                    *slot = (len, symbol);
+                }
+            }
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        Vlc { codes, lut }
     }
 
-    fn read(&self, bits: &mut Bits) -> i32 {
+    #[inline]
+    fn read_scalar(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
         symbol
+    }
+
+    #[inline]
+    fn read_fast(&self, bits: &mut Bits) -> i32 {
+        let v = bits.peek32_fast();
+        let (len, symbol) = self.lut[(v >> (32 - VLC_LUT_BITS)) as usize];
+        if len != 0 {
+            bits.pos += len as usize;
+            return symbol;
+        }
+        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
+        let (_, len, symbol) = self.codes[i];
+        bits.pos += len as usize;
+        symbol
+    }
+
+    #[inline]
+    fn read(&self, bits: &mut Bits) -> i32 {
+        if audio_opt_enabled() {
+            self.read_fast(bits)
+        } else {
+            self.read_scalar(bits)
+        }
     }
 }
 
@@ -1017,4 +1194,101 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
 
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_opt_switch_parses_rollback() {
+        assert!(parse_audio_opt(None));
+        assert!(parse_audio_opt(Some("1")));
+        assert!(parse_audio_opt(Some("true")));
+        assert!(!parse_audio_opt(Some("0")));
+        assert!(!parse_audio_opt(Some("false")));
+        assert!(!parse_audio_opt(Some("off")));
+        assert!(!parse_audio_opt(Some("no")));
+    }
+
+    #[test]
+    fn cursor_word_reader_matches_scalar_across_packets_and_skips() {
+        // Build 3 XMA packets (packet 0 has skip=1 so packet 1 is skipped to packet 2).
+        let mut data = vec![0u8; PACKET_BYTES * 3];
+        // Packet 0 header: frames=1, first_frame_bit=0, skip=1
+        let h0: u32 = (1 << 26) | 1;
+        data[0..4].copy_from_slice(&h0.to_be_bytes());
+        // Packet 2 header: frames=0, first_frame_bit=0, skip=0
+        let h2: u32 = 0;
+        data[PACKET_BYTES * 2..PACKET_BYTES * 2 + 4].copy_from_slice(&h2.to_be_bytes());
+        // Fill payloads with deterministic pseudo-random bytes.
+        for (i, b) in data.iter_mut().enumerate() {
+            let off = i % PACKET_BYTES;
+            if off >= 4 {
+                *b = ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8;
+            }
+        }
+
+        // Test aligned and misaligned bit starts crossing the packet 0 -> packet 2 skip boundary.
+        for bit_offset in 0..8 {
+            let start = PACKET_BITS - 113 + bit_offset;
+            for bit_len in [17usize, 56, 64, 128, 300, 1025] {
+                let mut ref_cursor = Cursor { data: &data, pos: start };
+                let mut ref_out = vec![0u8; bit_len.div_ceil(8)];
+                for i in 0..bit_len {
+                    ref_out[i / 8] |= (ref_cursor.bit().unwrap() as u8) << (7 - i % 8);
+                }
+
+                let mut fast_cursor = Cursor { data: &data, pos: start };
+                let mut fast_out = vec![0u8; bit_len.div_ceil(8)];
+                fast_cursor.read_bits_into(bit_len, &mut fast_out).unwrap();
+
+                assert_eq!(fast_out, ref_out, "mismatch at bit_offset={bit_offset}, bit_len={bit_len}");
+                assert_eq!(fast_cursor.pos, ref_cursor.pos);
+            }
+        }
+    }
+
+    #[test]
+    fn bits_peek32_fast_matches_scalar_every_offset() {
+        let data: Vec<u8> = (0u8..40).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        for pos in 0..(data.len() * 8) {
+            let b = Bits {
+                data: &data,
+                pos,
+                end: data.len() * 8,
+            };
+            assert_eq!(b.peek32_fast(), b.peek32_scalar(), "peek32 mismatch at bit {pos}");
+        }
+    }
+
+    #[test]
+    fn vlc_lut_matches_binary_search_all_tables() {
+        let c = codes();
+        let all_tables: [&Vlc; 7] = [
+            &c.scale,
+            &c.scale_rl,
+            &c.coef[0],
+            &c.coef[1],
+            &c.vec4,
+            &c.vec2,
+            &c.vec1,
+        ];
+        for (ti, vlc) in all_tables.iter().enumerate() {
+            // Test every exact code in the table (both <= 9 bits and > 9 bits).
+            for &(code, len, expected_sym) in &vlc.codes {
+                let buf = code.to_be_bytes();
+                let mut padded = [0u8; 16];
+                padded[..4].copy_from_slice(&buf);
+                let mut b_fast = Bits { data: &padded, pos: 0, end: 128 };
+                let mut b_ref = Bits { data: &padded, pos: 0, end: 128 };
+                let sym_fast = vlc.read_fast(&mut b_fast);
+                let sym_ref = vlc.read_scalar(&mut b_ref);
+                assert_eq!(sym_fast, expected_sym, "table {ti} fast sym mismatch");
+                assert_eq!(sym_fast, sym_ref, "table {ti} fast vs ref mismatch");
+                assert_eq!(b_fast.pos, len as usize);
+                assert_eq!(b_fast.pos, b_ref.pos);
+            }
+        }
+    }
 }

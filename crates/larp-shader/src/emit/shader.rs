@@ -769,6 +769,9 @@ impl Shader {
                 let fp16 = super::shader_fp16();
                 let native_fp16 = super::shader_native_fp16();
                 let vgpr_opt = super::shader_vgpr_opt();
+                let legacy_mul_exact = super::shader_legacy_mul_exact();
+                let med3_exact = super::shader_med3_exact();
+                let slice10_dxil = super::shader_slice10_dxil();
                 let protected_outputs: Vec<u32> = if fast_math || fp16 || native_fp16 {
                     self.outputs
                         .iter()
@@ -784,13 +787,16 @@ impl Shader {
                 } else {
                     Vec::new()
                 };
-                self.m.optimise_ext_full(
+                self.m.optimise_ext_pipeline(
                     ext_mask,
                     self.wave_size,
                     fast_math,
                     fp16,
                     native_fp16,
                     vgpr_opt,
+                    legacy_mul_exact,
+                    med3_exact,
+                    slice10_dxil,
                     &protected_outputs,
                 );
             }

@@ -32,6 +32,22 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `D3D12_RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): bit-exact on every translated
+/// ray query because `larp-gpu::rt::describe()` rejects all non-triangle geometries
+/// (`Refusal::Procedural`) and emits exclusively `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+pub(crate) const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// Returns the host ray-query flags for a site, optionally OR-ing `0x200`
+/// (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`) when `skip_procedural` is enabled.
+#[inline]
+pub(crate) fn effective_ray_flags(site_flags: u32, skip_procedural: bool) -> u32 {
+    if skip_procedural {
+        site_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+    } else {
+        site_flags
+    }
+}
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -121,7 +137,10 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags);
+        let flags = self
+            .s
+            .m
+            .i32(effective_ray_flags(site.flags, super::super::rt_skip_procedural()));
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -227,7 +246,10 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags);
+        let flags = self
+            .s
+            .m
+            .i32(effective_ray_flags(site.flags, super::super::rt_skip_procedural()));
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
@@ -527,5 +549,20 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, effective_ray_flags};
+
+    #[test]
+    fn skip_procedural_flag_behavior() {
+        assert_eq!(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0x200);
+        assert_eq!(effective_ray_flags(0x0, true), 0x200);
+        assert_eq!(effective_ray_flags(0x1, true), 0x201);
+        assert_eq!(effective_ray_flags(0x5, true), 0x205);
+        assert_eq!(effective_ray_flags(0x201, true), 0x201);
+        assert_eq!(effective_ray_flags(0x1, false), 0x1);
     }
 }

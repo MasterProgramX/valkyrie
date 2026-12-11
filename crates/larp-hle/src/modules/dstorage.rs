@@ -33,6 +33,9 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 mod stats;
 mod store;
@@ -406,6 +409,43 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Parses `LARP_RE_DSTORAGE_OPT` (Pilar 4: DirectStorage worker cap +
+/// `THREAD_PRIORITY_BELOW_NORMAL` to avoid L3/CPU contention with render and
+/// audio threads). Default ON (`true`); set `0`/`false`/`off`/`no` to roll back.
+pub fn parse_dstorage_opt(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn dstorage_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_dstorage_opt(std::env::var("LARP_RE_DSTORAGE_OPT").ok().as_deref()))
+}
+
+/// Computes the DirectStorage worker count:
+/// - With `LARP_RE_DSTORAGE_OPT=0`: original `logical_cpus` (all threads).
+/// - With `LARP_RE_DSTORAGE_OPT=1`: `(logical_cpus / 2).clamp(2, 6)` (e.g. 6 on
+///   a 12-thread CPU) so render/submit/audio threads keep dedicated cores/L3.
+/// - Explicit `LARP_DSTORAGE_WORKERS=N` overrides the cap (clamped to `1..=logical_cpus`).
+pub(crate) fn pick_worker_count(
+    logical_cpus: usize,
+    opt_enabled: bool,
+    override_env: Option<&str>,
+) -> usize {
+    let cpus = logical_cpus.max(1);
+    if !opt_enabled {
+        return cpus;
+    }
+    if let Some(n) = override_env.and_then(|s| s.trim().parse::<usize>().ok())
+        && n > 0
+    {
+        return n.min(cpus).min(32);
+    }
+    (cpus / 2).clamp(2, 6).min(cpus)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -431,7 +471,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical_cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let opt_on = dstorage_opt_enabled();
+        let workers = pick_worker_count(
+            logical_cpus,
+            opt_on,
+            std::env::var("LARP_DSTORAGE_WORKERS").ok().as_deref(),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -440,7 +486,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            enabled = opt_on,
+            workers = started,
+            logical_cpus,
+            below_normal = opt_on,
+            "LARP_RE_DSTORAGE_OPT: DirectStorage worker pool"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -474,6 +526,12 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    if dstorage_opt_enabled() {
+        // SAFETY: valid pseudo-handle for current worker thread.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1210,5 +1268,53 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dstorage_opt_switch_parses_rollback() {
+        assert!(parse_dstorage_opt(None));
+        assert!(parse_dstorage_opt(Some("1")));
+        assert!(parse_dstorage_opt(Some("true")));
+        assert!(!parse_dstorage_opt(Some("0")));
+        assert!(!parse_dstorage_opt(Some("false")));
+        assert!(!parse_dstorage_opt(Some("off")));
+        assert!(!parse_dstorage_opt(Some("no")));
+    }
+
+    #[test]
+    fn worker_count_caps_cleanly_and_honors_rollback_and_override() {
+        // Opt ON: 12-thread Ryzen 5 5500 -> 6 workers; 8t -> 4; 4t -> 2; 24t -> 6; 1t -> 1.
+        assert_eq!(pick_worker_count(12, true, None), 6);
+        assert_eq!(pick_worker_count(8, true, None), 4);
+        assert_eq!(pick_worker_count(4, true, None), 2);
+        assert_eq!(pick_worker_count(24, true, None), 6);
+        assert_eq!(pick_worker_count(1, true, None), 1);
+
+        // Opt OFF (LARP_RE_DSTORAGE_OPT=0): original full logical_cpus.
+        assert_eq!(pick_worker_count(12, false, None), 12);
+        assert_eq!(pick_worker_count(12, false, Some("4")), 12);
+
+        // Explicit override when opt ON, clamped to logical_cpus.
+        assert_eq!(pick_worker_count(12, true, Some("4")), 4);
+        assert_eq!(pick_worker_count(12, true, Some("99")), 12);
+        assert_eq!(pick_worker_count(12, true, Some("0")), 6);
+        assert_eq!(pick_worker_count(12, true, Some("invalid")), 6);
+    }
+
+    #[test]
+    fn zlib_inflate_integrity_preserved() {
+        // Valid RFC 1950 zlib stream for b"hello world"
+        let compressed: &[u8] = &[
+            0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x01,
+            0x00, 0x1a, 0x0b, 0x04, 0x5d,
+        ];
+        let mut out = [0u8; 16];
+        let n = inflate_into(compressed, &mut out).expect("valid zlib stream must inflate");
+        assert_eq!(&out[..n], b"hello world");
     }
 }
