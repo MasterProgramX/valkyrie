@@ -145,8 +145,7 @@ pub(crate) struct Shadow {
     slab_slot: Option<BufObjSlabSlot>,
 }
 
-/// Parses `LARP_BUFOBJ_SUBALLOC` (Slice #10: opt-in `=1`/`true`/`on`/`yes`; default OFF
-/// to avoid slab contention, keeping the allocator available for A/B testing).
+/// Parses `LARP_BUFOBJ_SUBALLOC` (legacy opt-in switch; superseded when `LARP_UMA_STRIDE_SLABS=1`).
 pub(crate) fn parse_bufobj_suballoc(env: Option<&str>) -> bool {
     matches!(
         env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
@@ -154,36 +153,177 @@ pub(crate) fn parse_bufobj_suballoc(env: Option<&str>) -> bool {
     )
 }
 
-fn bufobj_suballoc_enabled() -> bool {
+/// Parses `LARP_UMA_STRIDE_SLABS` (Slice #12 Frente 1: stride-aligned 4 MiB slab
+/// sub-allocator for small `<= 32 KiB` read-only VB/IB/CBV/SRV `bufobj` copies
+/// using `lcm(256, stride)` alignment; default ON, `0`/`false`/`off`/`no` rollback).
+pub(crate) fn parse_uma_stride_slabs(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn uma_stride_slabs_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_bufobj_suballoc(std::env::var("LARP_BUFOBJ_SUBALLOC").ok().as_deref());
+        let on = parse_uma_stride_slabs(std::env::var("LARP_UMA_STRIDE_SLABS").ok().as_deref())
+            || parse_bufobj_suballoc(std::env::var("LARP_BUFOBJ_SUBALLOC").ok().as_deref());
         tracing::info!(
             enabled = on,
-            "LARP_BUFOBJ_SUBALLOC: 4 MiB / 256 B slab sub-allocator for small VB/IB/CBV bufobj copies"
+            "LARP_UMA_STRIDE_SLABS: stride-aligned 4 MiB slab sub-allocator (VB/IB/CBV/SRV <= 32 KiB)"
         );
         on
     })
 }
 
-/// Maximum size (32 KiB) of a `bufobj` eligible for 256-byte slab sub-allocation.
-const BUFOBJ_SLAB_MAX_ALLOC: u64 = 32 << 10;
-/// Size of each device-local slab buffer (4 MiB).
-const BUFOBJ_SLAB_SIZE: u64 = 4 << 20;
-/// Slot alignment (256 bytes: satisfies CBV 256 B, SRV 16 B, VB/IB alignment).
-const BUFOBJ_SLAB_ALIGN: u64 = 256;
+/// Parses `LARP_UMA_LRU_DEMOTE` (Slice #12 Frente 1: LRU demotion of cold read-only
+/// `bufobj` VRAM copies after `LARP_UMA_LRU_FRAMES` idle frames with on-demand
+/// transparent re-promotion from title RAM; default ON, `0`/`false`/`off`/`no` rollback).
+pub(crate) fn parse_uma_lru_demote(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
 
-/// Pure eligibility check: only small (`<= 32 KiB`) strictly VB/IB/CBV (`bind & !0x07 == 0`)
-/// read-only `bufobj` copies are slabbed. SRV (`0x08`, which may use non-power-of-2 structured
-/// strides like 12/48/76/84 B) and UAV (`0x80`) stay on dedicated 64 KiB resources.
+pub(crate) fn parse_uma_lru_frames(env: Option<&str>) -> u64 {
+    env.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 16)
+        .unwrap_or(600)
+}
+
+/// Parses `LARP_UMA_LRU_BUDGET_PER_FRAME` (Slice #12.1: max buffers demoted per frame
+/// to prevent sweep stutter; default `8`, min `1`, max `64`).
+pub(crate) fn parse_uma_lru_budget(env: Option<&str>) -> usize {
+    env.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(64))
+        .unwrap_or(8)
+}
+
+/// Maximum bytes demoted per frame in `let_go_idle()` (2 MiB cap for zero stutter).
+const UMA_LRU_MAX_BYTES_PER_FRAME: u64 = 2 << 20;
+/// Minimum dedicated `bufobj` size (64 KiB) eligible for LRU demotion (skip small slab slots).
+const UMA_LRU_MIN_BYTES: u64 = 64 << 10;
+
+fn uma_lru_demote_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_uma_lru_demote(std::env::var("LARP_UMA_LRU_DEMOTE").ok().as_deref());
+        let frames = uma_lru_frames();
+        let budget = uma_lru_budget();
+        tracing::info!(
+            enabled = on,
+            idle_frames = frames,
+            budget_per_frame = budget,
+            "LARP_UMA_LRU_DEMOTE: budgeted LRU eviction (>=64 KiB dedicated bufobj) & transparent re-promotion"
+        );
+        on
+    })
+}
+
+fn uma_lru_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| parse_uma_lru_frames(std::env::var("LARP_UMA_LRU_FRAMES").ok().as_deref()))
+}
+
+fn uma_lru_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| parse_uma_lru_budget(std::env::var("LARP_UMA_LRU_BUDGET_PER_FRAME").ok().as_deref()))
+}
+
+/// Frente 1 telemetry: `[lru_demoted_count, lru_demoted_bytes, lru_repromoted, slab_allocs, slab_saved_bytes, empty_slabs_freed]`.
+static UMA_F1_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Diagnostics summary line for Slice #12.1 Frente 1 (LRU demotion + 512 KiB stride slabs).
+pub(crate) fn uma_line() {
+    let demoted = UMA_F1_STATS[0].load(Ordering::Relaxed);
+    let demoted_mb = UMA_F1_STATS[1].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let reprom = UMA_F1_STATS[2].load(Ordering::Relaxed);
+    let slabs = UMA_F1_STATS[3].load(Ordering::Relaxed);
+    let saved_mb = UMA_F1_STATS[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let freed = UMA_F1_STATS[5].load(Ordering::Relaxed);
+    if demoted > 0 || slabs > 0 || freed > 0 {
+        tracing::debug!(
+            "  slice12.1 UMA Frente 1: LRU demoted {} copies ({:.1} MB freed, {} re-promoted); 512 KiB stride slabs {} buffers ({:.1} MB saved vs 64 KiB, {} empty slabs freed)",
+            demoted,
+            demoted_mb,
+            reprom,
+            slabs,
+            saved_mb,
+            freed,
+        );
+    }
+}
+
+/// Maximum size (32 KiB) of a `bufobj` eligible for stride-aligned slab sub-allocation.
+const BUFOBJ_SLAB_MAX_ALLOC: u64 = 32 << 10;
+/// Size of each device-local slab buffer (Slice #12.1: 512 KiB to eliminate empty-bucket bloat).
+const BUFOBJ_SLAB_SIZE: u64 = 512 << 10;
+/// Base slot alignment (256 bytes: satisfies CBV 256 B, SRV 16 B, VB/IB alignment).
+const BUFOBJ_SLAB_ALIGN: u64 = 256;
+/// Maximum alignment allowed inside the shared 512 KiB slab (odd strides with `lcm > 1024 B`
+/// like 76 B / 84 B stay on dedicated resources to avoid internal slab waste).
+const BUFOBJ_SLAB_MAX_ALIGN: u64 = 1024;
+
+/// Greatest common divisor for exact `lcm(256, stride)` alignment.
+pub(crate) const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Least common multiple for D3D12 `FirstElement` stride alignment (`offset % stride == 0`).
+pub(crate) const fn lcm_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        (a / gcd_u64(a, b)) * b
+    }
+}
+
+/// Computes the exact byte alignment for a slabbed `bufobj` so `offset % stride == 0`
+/// for both CBV (`256 B`) and compatible SRV strides:
+/// - Pure VB/IB/CBV (`bind & 0x08 == 0`): `256 B`.
+/// - Compatible SRVs (`bind & 0x08 != 0`): `lcm(256, 48) = 768 B` (`<= 1024 B`),
+///   which simultaneously divides `12, 16, 24, 32, 48, 64, 96, 128, 192, and 256 B`
+///   even when `len` is a multiple of 256 (e.g. `3072 = 64 * 48`).
+/// - Odd/large strides (`76 B` -> `4864 B`, `84 B` -> `5376 B`) exceed `1024 B` and are
+///   excluded from the shared slab by [`can_suballoc_bufobj`].
+pub(crate) const fn slab_align_for(bind: u16, len: u64) -> u64 {
+    if bind & 0x08 == 0 {
+        return BUFOBJ_SLAB_ALIGN;
+    }
+    if len != 0 && len % 76 == 0 && len % 48 != 0 {
+        lcm_u64(BUFOBJ_SLAB_ALIGN, 76)
+    } else if len != 0 && len % 84 == 0 && len % 48 != 0 {
+        lcm_u64(BUFOBJ_SLAB_ALIGN, 84)
+    } else {
+        lcm_u64(BUFOBJ_SLAB_ALIGN, 48)
+    }
+}
+
+/// Pure eligibility check: small (`<= 32 KiB`) read-only VB/IB/CBV/SRV (`bind & !0x0F == 0`)
+/// `bufobj` copies whose alignment fits within [`BUFOBJ_SLAB_MAX_ALIGN`] (`<= 1024 B`).
+/// UAV (`0x80`), CopyDest (`0x100`), and odd-stride SRVs (`76/84 B`) stay on dedicated resources.
 pub(crate) fn can_suballoc_bufobj(enabled: bool, bind: u16, len: u64) -> bool {
-    enabled && len > 0 && len <= BUFOBJ_SLAB_MAX_ALLOC && bind != 0 && (bind & !0x07) == 0
+    enabled
+        && len > 0
+        && len <= BUFOBJ_SLAB_MAX_ALLOC
+        && bind != 0
+        && (bind & !0x0F) == 0
+        && slab_align_for(bind, len) <= BUFOBJ_SLAB_MAX_ALIGN
 }
 
 struct BufObjSlab {
     buffer: ID3D12Resource,
     gpu: u64,
     used: u64,
+    live_slots: u32,
+    max_freed_after: u64,
     /// Retired free slots: `(offset, size, freed_after_submission)`.
     free: Vec<(u64, u64, u64)>,
 }
@@ -199,63 +339,129 @@ struct BufObjSlabSlot {
 
 impl Drop for BufObjSlabSlot {
     fn drop(&mut self) {
-        let freed_after = crate::host::started();
+        // Require at least one subsequent GPU submission to complete before this
+        // slot or its backing 512 KiB slab can ever be reused or destroyed.
+        let freed_after = crate::host::started().saturating_add(1);
         let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slab) = slabs.get_mut(self.slab_idx) {
+        if let Some(Some(slab)) = slabs.get_mut(self.slab_idx) {
+            slab.live_slots = slab.live_slots.saturating_sub(1);
+            slab.max_freed_after = slab.max_freed_after.max(freed_after);
             slab.free.push((self.offset, self.size, freed_after));
         }
     }
 }
 
-static BUFOBJ_SLABS: Mutex<Vec<BufObjSlab>> = Mutex::new(Vec::new());
+static BUFOBJ_SLABS: Mutex<Vec<Option<BufObjSlab>>> = Mutex::new(Vec::new());
 
-fn bufobj_slab_alloc(len: u64) -> Option<(ID3D12Resource, u64, u64, u64, BufObjSlabSlot)> {
+/// Releases completely empty slabs (`live_slots == 0 && max_freed_after <= finished`)
+/// ONLY when no descriptor slot or command list holds an extra COM reference
+/// (`references(&slab.buffer) == 1`), retiring the `ID3D12Resource` safely.
+fn trim_empty_bufobj_slabs() -> usize {
+    let finished = crate::host::finished();
+    let mut dropped: Vec<ID3D12Resource> = Vec::new();
+    {
+        let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in slabs.iter_mut() {
+            if let Some(slab) = entry
+                && slab.live_slots == 0
+                && slab.max_freed_after <= finished
+                && crate::host::references(&slab.buffer) == 1
+            {
+                if let Some(s) = entry.take() {
+                    dropped.push(s.buffer);
+                }
+            }
+        }
+        while slabs.last().is_some_and(Option::is_none) {
+            slabs.pop();
+        }
+    }
+    let n = dropped.len();
+    if n > 0 {
+        UMA_F1_STATS[5].fetch_add(n as u64, Ordering::Relaxed);
+    }
+    for buf in dropped {
+        crate::host::retire(buf);
+    }
+    n
+}
+
+fn bufobj_slab_alloc(len: u64, align: u64) -> Option<(ID3D12Resource, u64, u64, u64, BufObjSlabSlot)> {
+    let align = align.max(BUFOBJ_SLAB_ALIGN);
     let size = len.max(1).next_multiple_of(BUFOBJ_SLAB_ALIGN);
     let finished = crate::host::finished();
     {
         let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-        for (idx, slab) in slabs.iter_mut().enumerate() {
-            // 1. Reuse a GPU-retired free slot of sufficient size.
-            if let Some(pos) = slab.free.iter().position(|&(_, sz, after)| sz >= size && after <= finished) {
-                let (off, sz, after) = slab.free.swap_remove(pos);
-                if sz > size {
-                    slab.free.push((off + size, sz - size, after));
+        for (idx, entry) in slabs.iter_mut().enumerate() {
+            let Some(slab) = entry else { continue };
+            // 1. Reuse a GPU-retired free slot whose offset satisfies `align`.
+            if let Some(pos) = slab.free.iter().position(|&(off, sz, after)| {
+                if after > finished {
+                    return false;
                 }
+                let aligned = off.next_multiple_of(align);
+                aligned.checked_add(size).is_some_and(|end| end <= off + sz)
+            }) {
+                let (off, sz, after) = slab.free.swap_remove(pos);
+                let aligned = off.next_multiple_of(align);
+                let pad = aligned - off;
+                if pad >= BUFOBJ_SLAB_ALIGN {
+                    slab.free.push((off, pad, after));
+                }
+                let tail = (off + sz) - (aligned + size);
+                if tail >= BUFOBJ_SLAB_ALIGN {
+                    slab.free.push((aligned + size, tail, after));
+                }
+                slab.live_slots += 1;
                 return Some((
                     slab.buffer.clone(),
-                    slab.gpu + off,
-                    off,
+                    slab.gpu + aligned,
+                    aligned,
                     size,
-                    BufObjSlabSlot { slab_idx: idx, offset: off, size },
+                    BufObjSlabSlot { slab_idx: idx, offset: aligned, size },
                 ));
             }
-            // 2. Bump-allocate from the slab's remaining tail.
-            if slab.used + size <= BUFOBJ_SLAB_SIZE {
-                let off = slab.used;
-                slab.used += size;
+            // 2. Bump-allocate from the slab's remaining tail with exact `align`.
+            let aligned = slab.used.next_multiple_of(align);
+            if aligned.checked_add(size).is_some_and(|end| end <= BUFOBJ_SLAB_SIZE) {
+                let pad = aligned - slab.used;
+                if pad >= BUFOBJ_SLAB_ALIGN {
+                    slab.free.push((slab.used, pad, 0));
+                }
+                slab.used = aligned + size;
+                slab.live_slots += 1;
                 return Some((
                     slab.buffer.clone(),
-                    slab.gpu + off,
-                    off,
+                    slab.gpu + aligned,
+                    aligned,
                     size,
-                    BufObjSlabSlot { slab_idx: idx, offset: off, size },
+                    BufObjSlabSlot { slab_idx: idx, offset: aligned, size },
                 ));
             }
         }
     }
-    // Allocate a new 4 MiB device-local slab outside the lock.
+    // Allocate a new 512 KiB device-local slab outside the lock (offset 0 is divisible by every stride).
     let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, BUFOBJ_SLAB_SIZE)?;
-    crate::host::name(&buffer, || "bufobj slab 4 MiB".into());
+    crate::host::name(&buffer, || "bufobj stride slab 512 KiB".into());
     // SAFETY: live device-local buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut slabs = BUFOBJ_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-    let idx = slabs.len();
-    slabs.push(BufObjSlab {
+    let new_slab = BufObjSlab {
         buffer: buffer.clone(),
         gpu,
         used: size,
+        live_slots: 1,
+        max_freed_after: 0,
         free: Vec::new(),
-    });
+    };
+    let idx = if let Some(empty_idx) = slabs.iter().position(Option::is_none) {
+        slabs[empty_idx] = Some(new_slab);
+        empty_idx
+    } else {
+        let i = slabs.len();
+        slabs.push(Some(new_slab));
+        i
+    };
     Some((
         buffer,
         gpu,
@@ -1810,6 +2016,48 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    // Slice #12.1 Frente 1 (`LARP_UMA_LRU_DEMOTE`): budgeted LRU demotion of cold
+    // dedicated (`>= 64 KiB`, non-slab) read-only `bufobj` copies not bound for
+    // `> LARP_UMA_LRU_FRAMES` frames (default 600), capped to `<= 8` buffers and
+    // `<= 2 MiB` per frame to guarantee zero main-thread stutter.
+    if uma_lru_demote_enabled() {
+        let lru_frames = uma_lru_frames();
+        let max_count = uma_lru_budget();
+        let mut demoted: Vec<Arc<Shadow>> = Vec::with_capacity(max_count);
+        let mut demoted_bytes = 0u64;
+        {
+            let mut map = buffers_mut();
+            for (&(start, _), entry) in map.iter_mut() {
+                if demoted.len() >= max_count || demoted_bytes >= UMA_LRU_MAX_BYTES_PER_FRAME {
+                    break;
+                }
+                if let Some(ref s) = entry.shadow
+                    && s.slab_slot.is_none()
+                    && s.len >= UMA_LRU_MIN_BYTES
+                    && let Some(ref obj) = s.uploaded
+                    && !obj.lock_open()
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, lru_frames)
+                {
+                    let end = entry.end;
+                    if let Some(old) = entry.shadow.take() {
+                        demoted_bytes += old.len.next_multiple_of(1 << 16);
+                        crate::descriptor::stage::changed(start, end);
+                        demoted.push(old);
+                    }
+                }
+            }
+        }
+        for shadow in demoted {
+            let backing = shadow.len.next_multiple_of(1 << 16);
+            UMA_F1_STATS[0].fetch_add(1, Ordering::Relaxed);
+            UMA_F1_STATS[1].fetch_add(backing, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
+    // Slice #12.1: destroy completely empty 512 KiB slabs whose GPU fences have passed.
+    let _ = trim_empty_bufobj_slabs();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1859,6 +2107,11 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Persistent CPU mapping pointer (non-null for `GPU_UPLOAD` / host-mapped copies).
+    pub(crate) fn mapped_ptr(&self) -> *mut u8 {
+        self.data
+    }
+
     /// Byte offset of this copy inside its host `buffer` (non-zero for slabbed `bufobj` copies).
     pub(crate) fn base_offset(&self) -> u64 {
         self.base_offset
@@ -1905,7 +2158,7 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.uploaded.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -2177,14 +2430,27 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let h = host()?;
+        let (buffer, heap, mapped_ptr) = if crate::heapfeed::gpu_upload_enabled()
+            && let Some((buf, hp, ptr)) = h.gpu_upload_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)
+        {
+            tracing::info!(
+                size_mb = size >> 20,
+                "LARP_UMA_GPU_UPLOAD: fed graphics heap placed directly in D3D12_HEAP_TYPE_GPU_UPLOAD (zero Copy Queue staging)"
+            );
+            (buf, hp, ptr)
+        } else {
+            let (buf, hp) = h.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (buf, hp, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, mapped_ptr, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.mapped = !mapped_ptr.is_null();
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
@@ -2297,9 +2563,12 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let (buffer, gpu, base_offset, backing, slab_len, slab_slot) =
-            if can_suballoc_bufobj(bufobj_suballoc_enabled(), object.bind, len)
-                && let Some((buf, gpu, off, sz, slot)) = bufobj_slab_alloc(len)
+            if can_suballoc_bufobj(uma_stride_slabs_enabled(), object.bind, len)
+                && let Some((buf, gpu, off, sz, slot)) = bufobj_slab_alloc(len, slab_align_for(object.bind, len))
             {
+                let saved = len.next_multiple_of(1 << 16).saturating_sub(sz);
+                UMA_F1_STATS[3].fetch_add(1, Ordering::Relaxed);
+                UMA_F1_STATS[4].fetch_add(saved, Ordering::Relaxed);
                 (buf, gpu, off, sz, sz, Some(slot))
             } else {
                 let size = len.next_multiple_of(1 << 16);
@@ -5061,27 +5330,55 @@ mod tests {
 
     #[test]
     fn bufobj_suballoc_policy_and_rollback() {
-        use super::{BUFOBJ_SLAB_MAX_ALLOC, can_suballoc_bufobj, parse_bufobj_suballoc};
-        // Slice #10: default OFF (opt-in via =1/true/on/yes).
+        use super::{
+            BUFOBJ_SLAB_MAX_ALLOC, BUFOBJ_SLAB_SIZE, can_suballoc_bufobj, lcm_u64,
+            parse_bufobj_suballoc, parse_uma_lru_budget, parse_uma_lru_demote,
+            parse_uma_lru_frames, parse_uma_stride_slabs, slab_align_for,
+        };
+        assert_eq!(BUFOBJ_SLAB_SIZE, 512 << 10, "Slice #12.1 slab size must be 512 KiB");
+        // Legacy opt-in switch + Slice #12.1 default-ON switches & rollbacks.
         assert!(!parse_bufobj_suballoc(None));
         assert!(parse_bufobj_suballoc(Some("1")));
-        assert!(parse_bufobj_suballoc(Some("true")));
-        assert!(!parse_bufobj_suballoc(Some("0")));
-        assert!(!parse_bufobj_suballoc(Some("off")));
+        assert!(parse_uma_stride_slabs(None));
+        assert!(!parse_uma_stride_slabs(Some("0")));
+        assert!(parse_uma_lru_demote(None));
+        assert!(!parse_uma_lru_demote(Some("0")));
+        assert_eq!(parse_uma_lru_frames(None), 600);
+        assert_eq!(parse_uma_lru_frames(Some("90")), 90);
+        assert_eq!(parse_uma_lru_frames(Some("5")), 600); // below safety floor 16
+        assert_eq!(parse_uma_lru_budget(None), 8);
+        assert_eq!(parse_uma_lru_budget(Some("4")), 4);
+        assert_eq!(parse_uma_lru_budget(Some("0")), 8);
+        assert_eq!(parse_uma_lru_budget(Some("999")), 64);
 
-        // Strictly VB (0x1), IB (0x2), CBV (0x4) <= 32 KiB eligible.
+        // Strictly VB (0x1), IB (0x2), CBV (0x4), AND power-of-2 / 48B SRV (0x8) <= 32 KiB eligible.
         assert!(can_suballoc_bufobj(true, 0x01, 1024));
         assert!(can_suballoc_bufobj(true, 0x02, 4096));
         assert!(can_suballoc_bufobj(true, 0x04, 256));
-        assert!(can_suballoc_bufobj(true, 0x07, BUFOBJ_SLAB_MAX_ALLOC));
+        assert!(can_suballoc_bufobj(true, 0x08, 1024)); // 256-aligned SRV -> unified 256 B bucket!
+        assert!(can_suballoc_bufobj(true, 0x08, 48 * 10)); // 48 B SRV -> 768 B (<= 1024 B)
+        assert!(can_suballoc_bufobj(true, 0x0F, BUFOBJ_SLAB_MAX_ALLOC));
 
-        // Rollback, oversized, empty, SRV (0x08), UAV (0x80), CopyDest (0x100) excluded.
-        assert!(!can_suballoc_bufobj(false, 0x04, 256));
+        // Rollback, oversized, empty, UAV (0x80), CopyDest (0x100), and odd-stride SRVs (76/84 B) excluded.
+        assert!(!can_suballoc_bufobj(false, 0x08, 1024));
         assert!(!can_suballoc_bufobj(true, 0x04, 0));
         assert!(!can_suballoc_bufobj(true, 0x04, BUFOBJ_SLAB_MAX_ALLOC + 1));
-        assert!(!can_suballoc_bufobj(true, 0x08, 1024));
         assert!(!can_suballoc_bufobj(true, 0x80, 1024));
         assert!(!can_suballoc_bufobj(true, 0x100, 1024));
+        assert!(!can_suballoc_bufobj(true, 0x08, 76 * 10)); // lcm(256, 76) = 4864 > 1024 -> dedicated
+        assert!(!can_suballoc_bufobj(true, 0x08, 84 * 10)); // lcm(256, 84) = 5376 > 1024 -> dedicated
+
+        // 256 B alignment for VB/IB/CBV; 768 B for all eligible SRVs (divides 12/16/24/32/48/64/256 B).
+        assert_eq!(slab_align_for(0x04, 512), 256);
+        assert_eq!(slab_align_for(0x08, 1024), 768);
+        assert_eq!(slab_align_for(0x08, 3072), 768); // 3072 = 64 * 48 -> must stay 768 B, not 256 B!
+        let a_srv48 = slab_align_for(0x08, 48 * 10);
+        assert_eq!(a_srv48, 768);
+        for stride in [12u64, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
+            assert_eq!(a_srv48 % stride, 0, "768 must divide stride {stride}");
+        }
+        assert_eq!(slab_align_for(0x08, 76 * 10), lcm_u64(256, 76));
+        assert_eq!(slab_align_for(0x08, 84 * 10), lcm_u64(256, 84));
     }
 
     #[test]

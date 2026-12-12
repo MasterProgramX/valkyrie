@@ -236,10 +236,38 @@ impl Staging {
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena {
-            let a = &mut self.arenas[i];
-            a.waiting = a.waiting.saturating_sub(1);
-            a.sent_in = a.sent_in.max(number);
+            if let Some(a) = self.arenas.get_mut(i) {
+                a.waiting = a.waiting.saturating_sub(1);
+                a.sent_in = a.sent_in.max(number);
+            }
         }
+    }
+
+    /// Slice #12 Frente 3 (`LARP_UMA_FEED_RING_TRIM`): drops excess retired upload
+    /// arenas (`waiting == 0 && sent_in <= finished`) beyond `max_keep` (default 3
+    /// frames in flight) so burst spikes don't pin excess upload memory permanently.
+    /// Returns `(arenas_trimmed, bytes_reclaimed)`.
+    pub(crate) fn trim_retired(&mut self, max_keep: usize) -> (usize, u64) {
+        if self.arenas.len() <= max_keep {
+            return (0, 0);
+        }
+        let finished = crate::host::finished();
+        let mut trimmed = 0usize;
+        // Drop from the tail backward so indices of lower active/waiting arenas stay stable.
+        while self.arenas.len() > max_keep {
+            let last = self.arenas.len() - 1;
+            if self.current == Some(last) {
+                break;
+            }
+            let a = &self.arenas[last];
+            if a.waiting == 0 && a.sent_in <= finished {
+                self.arenas.pop();
+                trimmed += 1;
+            } else {
+                break;
+            }
+        }
+        (trimmed, (trimmed as u64) * ARENA)
     }
 }
 

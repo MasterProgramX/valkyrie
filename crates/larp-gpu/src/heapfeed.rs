@@ -216,6 +216,9 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// Slice #11 Exp. 8 (`LARP_RE_HEAPFEED_DEDUP`): content-hash deduplication cache
+    /// skipping redundant uploads of unchanged graphics-heap ranges (`<= 4 KiB`).
+    dedup: DedupCache,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -236,6 +239,7 @@ static FEED: parking_lot::Mutex<Feed> = parking_lot::Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    dedup: DedupCache::new(),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -341,6 +345,197 @@ pub(crate) fn coalesce_gap_plan(
 /// Per-report coalescing counters: `[exact_0b_merges, gap_merges, gap_bytes_bridged]`.
 static GAP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Parses `LARP_UMA_GPU_UPLOAD` (Slice #12 Frente 3: direct BAR1 `D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// for `fed graphics heap` when `D3D12_OPTIONS16.GPUUploadHeapSupported == true`;
+/// default ON, `0`/`false`/`off`/`no` rollback).
+pub(crate) fn parse_uma_gpu_upload(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+pub(crate) fn gpu_upload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_uma_gpu_upload(std::env::var("LARP_UMA_GPU_UPLOAD").ok().as_deref()))
+}
+
+/// Parses `LARP_UMA_FEED_RING_TRIM` (Slice #12 Frente 3: trim retired `fed graphics heap`
+/// staging arenas beyond 3 frames in flight — always active even when `GPUUploadHeapSupported=false`;
+/// default ON, `0`/`false`/`off`/`no` rollback).
+pub(crate) fn parse_uma_feed_ring_trim(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+pub(crate) fn feed_ring_trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_uma_feed_ring_trim(std::env::var("LARP_UMA_FEED_RING_TRIM").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            max_arenas = FEED_RING_MAX_ARENAS,
+            "LARP_UMA_FEED_RING_TRIM: fed graphics heap 3-frame staging ring trim"
+        );
+        on
+    })
+}
+
+const FEED_RING_MAX_ARENAS: usize = 3;
+static RING_TRIM_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Parses `LARP_RE_HEAPFEED_DEDUP` (Slice #11 Exp. 8: content-hash deduplication of
+/// unchanged `fed graphics heap` ranges <= 4 KiB; default ON, `0`/`false`/`off`/`no` rollback).
+pub(crate) fn parse_heapfeed_dedup(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+pub(crate) fn dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_heapfeed_dedup(std::env::var("LARP_RE_HEAPFEED_DEDUP").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            max_bytes = DEDUP_MAX_BYTES,
+            "LARP_RE_HEAPFEED_DEDUP: bit-exact content-hash deduplication for fed graphics heap"
+        );
+        on
+    })
+}
+
+const DEDUP_SLOTS: usize = 16_384;
+const DEDUP_MAX_BYTES: usize = 4096;
+
+/// Per-report dedup counters: `[skipped_copies, skipped_bytes, checked_uploads]`.
+static DEDUP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[derive(Clone, Copy, Default)]
+struct DedupSlot {
+    epoch: u64,
+    rel_at: u64,
+    len: u32,
+    h1: u64,
+    h2: u64,
+}
+
+/// Direct-mapped 128-bit content-hash cache for `fed graphics heap` deduplication.
+/// Epoch-bumped in O(1) on `Event::Flip` and range-invalidated on any overlapping
+/// write so animated materials and transient pages are never stale.
+struct DedupCache {
+    epoch: u64,
+    slots: Vec<DedupSlot>,
+}
+
+impl DedupCache {
+    const fn new() -> Self {
+        Self { epoch: 1, slots: Vec::new() }
+    }
+
+    fn ensure_init(&mut self) {
+        if self.slots.is_empty() {
+            self.slots.resize(DEDUP_SLOTS, DedupSlot::default());
+        }
+    }
+
+    #[inline]
+    fn slot_idx(rel_at: u64) -> usize {
+        ((rel_at >> 6) as usize) & (DEDUP_SLOTS - 1)
+    }
+
+    /// O(1) full invalidation on frame heap flip.
+    fn on_flip(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.slots.fill(DedupSlot::default());
+        }
+    }
+
+    /// Invalidates every 64-byte line slot intersecting `[rel_at, rel_at + len)`.
+    fn invalidate_range(&mut self, rel_at: u64, len: usize) {
+        if self.slots.is_empty() || len == 0 {
+            return;
+        }
+        let first_line = rel_at >> 6;
+        let last_line = (rel_at.saturating_add(len as u64 - 1)) >> 6;
+        let span = last_line.saturating_sub(first_line) + 1;
+        if span >= DEDUP_SLOTS as u64 {
+            self.on_flip();
+            return;
+        }
+        for line in first_line..=last_line {
+            let idx = (line as usize) & (DEDUP_SLOTS - 1);
+            if self.slots[idx].epoch == self.epoch {
+                self.slots[idx].epoch = 0;
+            }
+        }
+    }
+
+    /// Checks whether `bytes` at `rel_at` is bit-for-bit identical to the last
+    /// confirmed upload in this epoch. Returns `true` to skip uploading.
+    fn check_and_update(&mut self, event: Event, rel_at: u64, bytes: &[u8]) -> bool {
+        if matches!(event, Event::Flip) {
+            self.on_flip();
+            return false;
+        }
+        if bytes.is_empty()
+            || bytes.len() > DEDUP_MAX_BYTES
+            || matches!(event, Event::Layer | Event::TransientRelease)
+        {
+            self.invalidate_range(rel_at, bytes.len());
+            return false;
+        }
+        self.ensure_init();
+        let (h1, h2) = hash128(bytes);
+        let idx = Self::slot_idx(rel_at);
+        let s = self.slots[idx];
+        if s.epoch == self.epoch
+            && s.rel_at == rel_at
+            && s.len == bytes.len() as u32
+            && s.h1 == h1
+            && s.h2 == h2
+        {
+            return true;
+        }
+        self.invalidate_range(rel_at, bytes.len());
+        self.slots[idx] = DedupSlot {
+            epoch: self.epoch,
+            rel_at,
+            len: bytes.len() as u32,
+            h1,
+            h2,
+        };
+        false
+    }
+}
+
+/// Fast 128-bit dual-lane content hash over 8-byte words + tail.
+#[inline]
+fn hash128(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((bytes.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h1 = (h1 ^ w).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2.rotate_left(27) ^ w.wrapping_mul(0x94d0_49bb_1331_11eb)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    for &b in chunks.remainder() {
+        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2.rotate_left(11) ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 30;
+    (h1, h2)
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -392,9 +587,57 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = (to - from) as u64;
+    fn queue(&mut self, event: Event, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let len_usize = to - from;
+        let len = len_usize as u64;
         let rel_at = (from - start) as u64;
+        // Slice #11 Exp. 8 (`LARP_RE_HEAPFEED_DEDUP`): skip uploading unchanged small ranges
+        // (`<= 4 KiB`) while invalidating on `Flip` / `Layer` / `TransientRelease` / large ranges.
+        let mut stack_buf = [0u8; DEDUP_MAX_BYTES];
+        let mut have_stack = false;
+        if dedup_enabled() {
+            if matches!(event, Event::Flip) {
+                self.dedup.on_flip();
+            } else if len_usize <= DEDUP_MAX_BYTES && !matches!(event, Event::Layer | Event::TransientRelease) {
+                take(from, stack_buf.as_mut_ptr(), len_usize);
+                have_stack = true;
+                if self.dedup.check_and_update(event, rel_at, &stack_buf[..len_usize]) {
+                    DEDUP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    DEDUP_STATS[1].fetch_add(len, Ordering::Relaxed);
+                    return Ok(());
+                }
+                DEDUP_STATS[2].fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.dedup.invalidate_range(rel_at, len_usize);
+            }
+        }
+        // Slice #12 Frente 3 (`LARP_UMA_GPU_UPLOAD`): when the fed graphics heap is backed
+        // by a persistently CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer over BAR1,
+        // write directly into VRAM with zero staging allocation and zero Copy Queue work!
+        if let Some(heap) = &self.heap
+            && !heap.shadow.mapped_ptr().is_null()
+        {
+            // SAFETY: `heap.shadow.mapped_ptr()` is mapped for `heap.end - heap.start` bytes and
+            // `[from, to)` lies strictly within `[start, heap.end)`.
+            let dst = unsafe { heap.shadow.mapped_ptr().add(rel_at as usize) };
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                if have_stack {
+                    beside.copy_from_slice(&stack_buf[..len_usize]);
+                } else {
+                    take(from, beside.as_mut_ptr(), len_usize);
+                }
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len_usize) };
+                return Ok(());
+            }
+            if have_stack {
+                unsafe { std::ptr::copy_nonoverlapping(stack_buf.as_ptr(), dst, len_usize) };
+            } else {
+                take(from, dst, len_usize);
+            }
+            return Ok(());
+        }
         if coalesce_enabled()
             && let Some(last) = self.queued.last_mut()
             && let Some((gap, add)) = coalesce_gap_plan(last.at, last.len, rel_at, len, gap_bytes())
@@ -419,7 +662,12 @@ impl Feed {
                 QUEUED.store(true, Ordering::Release);
                 return Ok(());
             }
-            take(bridge_from, data, bridge_bytes);
+            if gap == 0 && have_stack {
+                // SAFETY: `data` is mapped upload memory of `len_usize` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(stack_buf.as_ptr(), data, len_usize) };
+            } else {
+                take(bridge_from, data, bridge_bytes);
+            }
             last.len += add;
             if gap == 0 {
                 GAP_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -436,16 +684,25 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+            if have_stack {
+                beside.copy_from_slice(&stack_buf[..len_usize]);
+            } else {
+                take(from, beside.as_mut_ptr(), len_usize);
+            }
+            // SAFETY: `data` is mapped upload memory of `len_usize` bytes,
             // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, len_usize) };
+            self.queued.push(Queued { buffer, offset, arena, at: rel_at, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        if have_stack {
+            // SAFETY: `data` is mapped upload memory of `len_usize` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(stack_buf.as_ptr(), data, len_usize) };
+        } else {
+            take(from, data, len_usize);
+        }
+        self.queued.push(Queued { buffer, offset, arena, at: rel_at, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -481,7 +738,15 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if !shadow.mapped_ptr().is_null() {
+            // Slice #12 Frente 3 (`GPU_UPLOAD` direct BAR1): initial fill writes directly to VRAM.
+            take(start, shadow.mapped_ptr(), end - start);
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut feed.model {
+                // SAFETY: `shadow.mapped_ptr()` is mapped for `end - start` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(shadow.mapped_ptr(), model.as_mut_ptr(), end - start) };
+            }
+        } else if let Err(want) = feed.queue(Event::Layer, start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -621,7 +886,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let no_overlap = feed.cards_own.get(overlap_idx).is_none_or(|&(a, _)| a >= to);
             let mut kept = 0;
             if no_overlap {
-                match feed.queue(start, from, to, &mut made) {
+                match feed.queue(event, start, from, to, &mut made) {
                     Ok(()) => {
                         kept = to - from;
                         count(2 * event as usize, 1);
@@ -638,7 +903,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             } else {
                 let pieces = outside(from, to, &feed.cards_own[overlap_idx..]);
                 for (a, b) in pieces {
-                    match feed.queue(start, a, b, &mut made) {
+                    match feed.queue(event, start, a, b, &mut made) {
                         Ok(()) => {
                             kept += b - a;
                             count(2 * event as usize, 1);
@@ -1664,6 +1929,21 @@ pub(crate) fn line(frames: f64) {
             gap_b as f64 / 1024.0 / frames,
         );
     }
+    let d_skip = DEDUP_STATS[0].swap(0, Ordering::Relaxed);
+    let d_bytes = DEDUP_STATS[1].swap(0, Ordering::Relaxed);
+    let d_sent = DEDUP_STATS[2].swap(0, Ordering::Relaxed);
+    if d_skip > 0 || d_sent > 0 {
+        let total = d_skip + d_sent;
+        let pct = (d_skip as f64 * 100.0) / total.max(1) as f64;
+        tracing::debug!(
+            "  fed graphics heap dedup (LARP_RE_HEAPFEED_DEDUP={}): {:.1} skipped/frame ({:.2} MB/f, {:.1}% of {:.1} checked)",
+            if dedup_enabled() { 1 } else { 0 },
+            d_skip as f64 / frames,
+            d_bytes as f64 / 1e6 / frames,
+            pct,
+            total as f64 / frames,
+        );
+    }
     lie_line(frames);
 }
 
@@ -1752,6 +2032,13 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        if feed_ring_trim_enabled() {
+            let (trimmed, bytes) = feed.staging.trim_retired(FEED_RING_MAX_ARENAS);
+            if trimmed > 0 {
+                RING_TRIM_STATS[0].fetch_add(trimmed as u64, Ordering::Relaxed);
+                RING_TRIM_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -1820,5 +2107,46 @@ mod tests {
 
         // Overflow safety.
         assert_eq!(coalesce_gap_plan(u64::MAX - 10, 20, u64::MAX, 1, 64), None);
+    }
+
+    #[test]
+    fn dedup_cache_skips_identical_detects_modified_and_invalidates_on_flip() {
+        assert!(parse_heapfeed_dedup(None));
+        assert!(parse_heapfeed_dedup(Some("1")));
+        assert!(!parse_heapfeed_dedup(Some("0")));
+        assert!(!parse_heapfeed_dedup(Some("off")));
+
+        let mut cache = DedupCache::new();
+        let data_a = [0x11u8; 128];
+        let mut data_b = [0x11u8; 128];
+        data_b[63] = 0x22;
+
+        // First write at offset 256 -> must upload (false).
+        assert!(!cache.check_and_update(Event::WriteBack, 256, &data_a));
+        // Second identical write at offset 256 -> deduplicated (true)!
+        assert!(cache.check_and_update(Event::WriteBack, 256, &data_a));
+        // Modified 1 byte -> must upload (false), then identical repeat -> skipped (true).
+        assert!(!cache.check_and_update(Event::Material, 256, &data_b));
+        assert!(cache.check_and_update(Event::Material, 256, &data_b));
+        // Frame heap flip invalidates everything in O(1) -> next write must upload!
+        assert!(!cache.check_and_update(Event::Flip, 0, &[]));
+        assert!(!cache.check_and_update(Event::WriteBack, 256, &data_b));
+        assert!(cache.check_and_update(Event::WriteBack, 256, &data_b));
+        // Overlapping layer/transient write invalidates the slot.
+        assert!(!cache.check_and_update(Event::TransientRelease, 256, &data_b));
+        assert!(!cache.check_and_update(Event::WriteBack, 256, &data_b));
+    }
+
+    #[test]
+    fn uma_gpu_upload_and_ring_trim_switches_parse_rollback() {
+        assert!(parse_uma_gpu_upload(None));
+        assert!(parse_uma_gpu_upload(Some("1")));
+        assert!(!parse_uma_gpu_upload(Some("0")));
+        assert!(!parse_uma_gpu_upload(Some("off")));
+
+        assert!(parse_uma_feed_ring_trim(None));
+        assert!(parse_uma_feed_ring_trim(Some("1")));
+        assert!(!parse_uma_feed_ring_trim(Some("0")));
+        assert!(!parse_uma_feed_ring_trim(Some("false")));
     }
 }

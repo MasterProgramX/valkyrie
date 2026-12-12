@@ -471,6 +471,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::poolheap::trim_sparse_heaps();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -10542,10 +10543,19 @@ impl HostList {
     pub(crate) fn submission_traits(&self) -> crate::coalesce::SubmissionTraits {
         let d = self.deferred();
         let has_writes_or_queries = !d.writes.is_empty() || d.ends_at_write;
-        let has_readback = !d.backs.is_empty()
-            || !d.readbacks.is_empty()
-            || !d.open_uses.is_empty()
-            || d.copies.iter().any(|s| matches!(s, Step::Run(_)));
+        // Slice #11 Exp. 4 (`LARP_RE_ASYNC_READBACK=1`): continuous GPU->CPU readbacks
+        // (`d.backs` / `d.readbacks`, e.g. water/wind queries read 2+ frames later via
+        // fence/ring) do NOT require flushing mid-frame; only synchronous CPU-side hazards
+        // (`open_uses` under an open write lock or `Step::Run`) force an immediate flush.
+        // Any truly synchronous title readback still flushes at its fence `Signal`/`Wait`.
+        let has_readback = if crate::coalesce::async_readback_enabled() {
+            !d.open_uses.is_empty() || d.copies.iter().any(|s| matches!(s, Step::Run(_)))
+        } else {
+            !d.backs.is_empty()
+                || !d.readbacks.is_empty()
+                || !d.open_uses.is_empty()
+                || d.copies.iter().any(|s| matches!(s, Step::Run(_)))
+        };
         drop(d);
         let has_sync_barrier = self.repeat().syncs;
         crate::coalesce::SubmissionTraits {
@@ -12585,6 +12595,7 @@ impl Meter {
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
+        crate::shadow::uma_line();
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -13492,16 +13503,11 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
-    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
-    /// (unordered access).
-    pub(crate) fn card_mapped_buffer_as(
-        &self,
-        pool: Pool,
-        size: u64,
-        uav: bool,
-    ) -> Option<(ID3D12Resource, *mut u8)> {
+    /// Queries and caches `D3D12_FEATURE_DATA_D3D12_OPTIONS16::GPUUploadHeapSupported`
+    /// (requires Resizable BAR + WDDM 3.0+ / Agility SDK support).
+    pub(crate) fn gpu_upload_heap_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
+        *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -13511,9 +13517,24 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+            let ok = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(
+                gpu_upload_heap_supported = ok,
+                "LARP_UMA_GPU_UPLOAD: D3D12_OPTIONS16.GPUUploadHeapSupported queried"
+            );
+            ok
+        })
+    }
+
+    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
+    /// (unordered access).
+    pub(crate) fn card_mapped_buffer_as(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.gpu_upload_heap_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -13602,6 +13623,40 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Same as [`Host::uav_buffer_in_heap`], backed by `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// and CPU-mapped over BAR1 when `GPUUploadHeapSupported == true` (Slice #12 Frente 3).
+    pub(crate) fn gpu_upload_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.gpu_upload_heap_supported() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = made.ok().and(heap)?;
+        crate::hostmem::heap(pool, &heap);
+        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: GPU_UPLOAD placed buffer supports persistent CPU Map.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+            return None;
+        }
+        note_buffer("GPU_UPLOAD heap buffer", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of

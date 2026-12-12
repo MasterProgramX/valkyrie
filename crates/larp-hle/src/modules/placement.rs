@@ -230,14 +230,57 @@ fn mode() -> Mode {
     })
 }
 
+/// Parses `LARP_RE_JOB_BALANCE` (Slice #11 Exp. 7: conservative 3-tier priority
+/// balancing for 6C/12T CPUs — elevates recording threads `8-12` and layer frame
+/// threads to `THREAD_PRIORITY_ABOVE_NORMAL` while `dstorage` runs `BELOW_NORMAL`).
+/// Default ON (`true`); set `0`/`false`/`off`/`no` to roll back.
+pub(crate) fn parse_job_balance(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn job_balance_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_job_balance(std::env::var("LARP_RE_JOB_BALANCE").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "LARP_RE_JOB_BALANCE: 3-tier thread priority balancing (recording/frame ABOVE_NORMAL, dstorage BELOW_NORMAL)"
+        );
+        on
+    })
+}
+
+/// Returns true when a console processor mask targets RAGE's recording threads
+/// (console processors 8..=12, bitmask `0x1F00`).
+#[inline]
+pub(crate) fn is_recording_mask(mask: u64) -> bool {
+    mask != 0 && (mask & !0x1F00) == 0
+}
+
+fn elevate_frame_priority(thread: *mut c_void) {
+    if !job_balance_enabled() {
+        return;
+    }
+    // THREAD_PRIORITY_ABOVE_NORMAL = 1.
+    const ABOVE_NORMAL: i32 = 1;
+    let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let _ = set_prio(thread, ABOVE_NORMAL);
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    let balance = job_balance_enabled();
+    if bound_to().is_some() || balance {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
+        if bound_to().is_some() {
+            larp_gpu::on_report(report);
+        }
     }
 }
 
@@ -322,6 +365,7 @@ pub fn title_thread() {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+    elevate_frame_priority(current_thread());
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -481,6 +525,9 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    if is_recording_mask(asked.mask as u64) {
+        elevate_frame_priority(thread);
+    }
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
@@ -514,5 +561,27 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_recording_mask, parse_job_balance};
+
+    #[test]
+    fn job_balance_switch_and_recording_mask_detection() {
+        assert!(parse_job_balance(None));
+        assert!(parse_job_balance(Some("1")));
+        assert!(!parse_job_balance(Some("0")));
+        assert!(!parse_job_balance(Some("off")));
+
+        // Console processors 8..=12 (0x1F00) are RAGE's 5 recording threads.
+        assert!(is_recording_mask(0x1F00));
+        assert!(is_recording_mask(1 << 8));
+        assert!(is_recording_mask(1 << 12));
+        // Broad masks (0-13 = 0x3FFF, 0-7 = 0x00FF) or 0 are not recording-only.
+        assert!(!is_recording_mask(0));
+        assert!(!is_recording_mask(0x00FF));
+        assert!(!is_recording_mask(0x3FFF));
     }
 }

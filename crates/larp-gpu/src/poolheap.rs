@@ -64,9 +64,265 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2,
+    D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
+
+/// Parses `LARP_UMA_SPARSE_ALIAS` (Slice #12 Frente 2: sparse reserved-resource backing
+/// for large transient alias-pool buffers using Tiled Resources Tier 3 + 64 KiB tile
+/// unmapping after `LARP_UMA_SPARSE_IDLE_FRAMES` idle frames; default ON, `0` rollback).
+pub(crate) fn parse_uma_sparse_alias(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+pub(crate) fn parse_uma_sparse_idle_frames(env: Option<&str>) -> u64 {
+    env.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 16)
+        .unwrap_or(120)
+}
+
+fn uma_sparse_alias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_uma_sparse_alias(std::env::var("LARP_UMA_SPARSE_ALIAS").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            idle_frames = parse_uma_sparse_idle_frames(std::env::var("LARP_UMA_SPARSE_IDLE_FRAMES").ok().as_deref()),
+            "LARP_UMA_SPARSE_ALIAS: Tier-3 sparse tile backing for large alias-pool transient buffers"
+        );
+        on
+    })
+}
+
+/// Minimum size (256 KiB) for an alias-pool buffer to use sparse tile backing instead of
+/// occupying permanent space in the monolithic static alias heap.
+const SPARSE_ALIAS_MIN_BYTES: u64 = 256 << 10;
+
+/// Pure eligibility rule: buffers >= 256 KiB on Tiled Resources Tier 3 are eligible for
+/// sparse reserved backing; RT/DS textures and incompatible formats explicitly remain on
+/// the classic Tier-2 placed `ID3D12Heap` path.
+pub(crate) fn is_sparse_alias_eligible(
+    enabled: bool,
+    tier3: bool,
+    desc: &D3D12_RESOURCE_DESC,
+    size: u64,
+) -> bool {
+    enabled
+        && tier3
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && size >= SPARSE_ALIAS_MIN_BYTES
+        && (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0
+}
+
+/// Logical state of a 64 KiB tile region inside a sparse alias-pool resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum TileState {
+    Unmapped,
+    Mapped { heap_id: usize, tile_offset: u32, last_used_frame: u64 },
+    PendingUnmap { heap_id: usize, tile_offset: u32, freed_after_fence: u64 },
+}
+
+/// Physical heap slot tracked by [`SparseAliasTilePool`].
+#[allow(dead_code)]
+struct PhysicalTileHeap {
+    live_tiles: u32,
+    max_freed_after: u64,
+    bytes: u64,
+    /// Optional real D3D12 physical heap (dropped immediately when `live_tiles == 0`
+    /// and `finished_fence >= max_freed_after`).
+    heap: Option<ID3D12Heap>,
+}
+
+/// Pure, fence-safe 64 KiB physical tile pool state machine for sparse alias-pool
+/// regions (maps tiles on demand, unmaps idle regions via `D3D12_TILE_RANGE_FLAG_NULL`
+/// after `idle_frames`, and immediately releases empty physical `ID3D12Heap`s once
+/// `finished_fence >= max_freed_after`, capped per frame to avoid stutter).
+#[allow(dead_code)]
+pub(crate) struct SparseAliasTilePool {
+    tiles_per_heap: u32,
+    idle_frames: u64,
+    /// Per physical heap slot (`None` once released back to OS/D3D12).
+    heaps: Vec<Option<PhysicalTileHeap>>,
+    /// Free physical tiles ready for immediate reuse: `(heap_id, tile_offset)`.
+    free_tiles: Vec<(usize, u32)>,
+    /// Regions keyed by virtual address: `Vec<TileState>` (one per 64 KiB tile).
+    regions: HashMap<usize, Vec<TileState>>,
+    pub(crate) unmapped_total: u64,
+    pub(crate) heaps_reclaimed: u64,
+    pub(crate) bytes_reclaimed: u64,
+}
+
+#[allow(dead_code)]
+impl SparseAliasTilePool {
+    pub(crate) fn new(tiles_per_heap: u32, idle_frames: u64) -> Self {
+        Self {
+            tiles_per_heap: tiles_per_heap.max(1),
+            idle_frames,
+            heaps: Vec::new(),
+            free_tiles: Vec::new(),
+            regions: HashMap::new(),
+            unmapped_total: 0,
+            heaps_reclaimed: 0,
+            bytes_reclaimed: 0,
+        }
+    }
+
+    /// Ensures every 64 KiB tile of `region_addr` (`tile_count` tiles) is mapped for
+    /// `current_frame`. Returns number of newly mapped tiles requiring `UpdateTileMappings`.
+    pub(crate) fn map_region(&mut self, region_addr: usize, tile_count: usize, current_frame: u64) -> usize {
+        let tiles = self
+            .regions
+            .entry(region_addr)
+            .or_insert_with(|| vec![TileState::Unmapped; tile_count]);
+        let mut newly_mapped = 0usize;
+        for slot in tiles.iter_mut() {
+            match *slot {
+                TileState::Mapped { heap_id, tile_offset, .. } => {
+                    *slot = TileState::Mapped {
+                        heap_id,
+                        tile_offset,
+                        last_used_frame: current_frame,
+                    };
+                }
+                TileState::PendingUnmap { heap_id, tile_offset, .. } => {
+                    *slot = TileState::Mapped {
+                        heap_id,
+                        tile_offset,
+                        last_used_frame: current_frame,
+                    };
+                }
+                TileState::Unmapped => {
+                    let (heap_id, tile_offset) = if let Some(pair) = self.free_tiles.pop() {
+                        pair
+                    } else {
+                        let new_heap = PhysicalTileHeap {
+                            live_tiles: 0,
+                            max_freed_after: 0,
+                            bytes: u64::from(self.tiles_per_heap) * (PAGE as u64),
+                            heap: None,
+                        };
+                        let hid = if let Some(reuse) = self.heaps.iter().position(Option::is_none) {
+                            self.heaps[reuse] = Some(new_heap);
+                            reuse
+                        } else {
+                            let i = self.heaps.len();
+                            self.heaps.push(Some(new_heap));
+                            i
+                        };
+                        for t in (1..self.tiles_per_heap).rev() {
+                            self.free_tiles.push((hid, t));
+                        }
+                        (hid, 0)
+                    };
+                    if let Some(h) = self.heaps[heap_id].as_mut() {
+                        h.live_tiles += 1;
+                    }
+                    *slot = TileState::Mapped {
+                        heap_id,
+                        tile_offset,
+                        last_used_frame: current_frame,
+                    };
+                    newly_mapped += 1;
+                }
+            }
+        }
+        newly_mapped
+    }
+
+    /// Schedules `D3D12_TILE_RANGE_FLAG_NULL` unmaps for regions idle `> idle_frames`,
+    /// retires tiles whose `freed_after_fence <= finished_fence`, and immediately
+    /// releases up to `max_heaps_to_release` 100%-empty physical `ID3D12Heap`s to the OS.
+    pub(crate) fn sweep_idle(
+        &mut self,
+        current_frame: u64,
+        current_fence: u64,
+        finished_fence: u64,
+        max_heaps_to_release: usize,
+    ) -> usize {
+        let mut scheduled_null = 0usize;
+        for tiles in self.regions.values_mut() {
+            for slot in tiles.iter_mut() {
+                match *slot {
+                    TileState::Mapped {
+                        heap_id,
+                        tile_offset,
+                        last_used_frame,
+                    } if current_frame.saturating_sub(last_used_frame) > self.idle_frames => {
+                        *slot = TileState::PendingUnmap {
+                            heap_id,
+                            tile_offset,
+                            freed_after_fence: current_fence,
+                        };
+                        scheduled_null += 1;
+                    }
+                    TileState::PendingUnmap {
+                        heap_id,
+                        tile_offset,
+                        freed_after_fence,
+                    } if finished_fence >= freed_after_fence => {
+                        *slot = TileState::Unmapped;
+                        self.unmapped_total += 1;
+                        if let Some(h) = self.heaps[heap_id].as_mut() {
+                            h.live_tiles = h.live_tiles.saturating_sub(1);
+                            h.max_freed_after = h.max_freed_after.max(freed_after_fence);
+                        }
+                        self.free_tiles.push((heap_id, tile_offset));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Immediately release 100%-empty physical tile heaps whose fence has passed
+        // (capped per frame to avoid stutter spikes).
+        let mut released_now = 0usize;
+        for (hid, slot) in self.heaps.iter_mut().enumerate() {
+            if released_now >= max_heaps_to_release {
+                break;
+            }
+            if let Some(h) = slot
+                && h.live_tiles == 0
+                && finished_fence >= h.max_freed_after
+            {
+                let bytes = h.bytes;
+                self.free_tiles.retain(|&(h_id, _)| h_id != hid);
+                // Dropping `PhysicalTileHeap` drops the underlying `ID3D12Heap` immediately.
+                let _ = slot.take();
+                self.heaps_reclaimed += 1;
+                self.bytes_reclaimed += bytes;
+                released_now += 1;
+            }
+        }
+        scheduled_null
+    }
+
+    pub(crate) fn live_tiles(&self) -> u32 {
+        self.heaps.iter().filter_map(|h| h.as_ref().map(|x| x.live_tiles)).sum()
+    }
+
+    pub(crate) fn resident_heaps(&self) -> usize {
+        self.heaps.iter().filter(|h| h.is_some()).count()
+    }
+}
+
+/// Global telemetry for Slice #12.1 empty physical tile-heap trims (`[heaps, bytes]`).
+static SPARSE_HEAPS_TRIMMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Trims empty spare `heaps::Kind::Card` heaps (including sparse alias tile heaps)
+/// during `host::sweep()` so `heaps' free space` stays bounded.
+pub(crate) fn trim_sparse_heaps() {
+    if !uma_sparse_alias_enabled() {
+        return;
+    }
+    let reclaimed = crate::heaps::trim_empty_heaps(true);
+    if reclaimed > 0 {
+        SPARSE_HEAPS_TRIMMED[0].fetch_add(1, Relaxed);
+        SPARSE_HEAPS_TRIMMED[1].fetch_add(reclaimed, Relaxed);
+    }
+}
 
 const PAGE: usize = 64 << 10;
 
@@ -313,6 +569,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let tier3 = options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_3.0;
+    let sparse_alias_on = uma_sparse_alias_enabled();
+    let mut sparse_excluded_count = 0u64;
+    let mut sparse_excluded_bytes = 0u64;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
@@ -326,7 +586,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             continue;
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
+            let sz = m.desc.Width.next_multiple_of(PAGE as u64);
+            if is_sparse_alias_eligible(sparse_alias_on, tier3, &m.desc, sz) {
+                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                sparse_excluded_count += 1;
+                sparse_excluded_bytes += sz;
+                continue;
+            }
+            (sz, PAGE as u64)
         } else {
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
@@ -416,7 +683,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[2].store(held, Relaxed);
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page \
+         (LARP_UMA_SPARSE_ALIAS={}: {} buffers / {} MB offloaded from static heap)",
         range.0,
         range.1 - range.0,
         ones.len(),
@@ -424,6 +692,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         own >> 20,
         held >> 20,
         heaps.len(),
+        if sparse_alias_on { 1 } else { 0 },
+        sparse_excluded_count,
+        sparse_excluded_bytes >> 20,
     );
     let places = ones
         .iter()
@@ -473,7 +744,7 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         pages' table was busy {}, heaps refused {}; sparse alias empty heaps trimmed: {} ({} MB)",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -486,5 +757,62 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        SPARSE_HEAPS_TRIMMED[0].load(Relaxed),
+        SPARSE_HEAPS_TRIMMED[1].load(Relaxed) >> 20,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+    #[test]
+    fn sparse_alias_switch_and_eligibility() {
+        assert!(parse_uma_sparse_alias(None));
+        assert!(parse_uma_sparse_alias(Some("1")));
+        assert!(!parse_uma_sparse_alias(Some("0")));
+        assert!(!parse_uma_sparse_alias(Some("off")));
+        assert_eq!(parse_uma_sparse_idle_frames(None), 120);
+        assert_eq!(parse_uma_sparse_idle_frames(Some("90")), 90);
+
+        let buf = buffer_desc(512 << 10);
+        assert!(is_sparse_alias_eligible(true, true, &buf, 512 << 10));
+        assert!(!is_sparse_alias_eligible(false, true, &buf, 512 << 10));
+        assert!(!is_sparse_alias_eligible(true, false, &buf, 512 << 10));
+        assert!(!is_sparse_alias_eligible(true, true, &buf, 64 << 10)); // below 256 KiB
+
+        // Render target texture must stay on classic placed heap path.
+        let rt = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(!is_sparse_alias_eligible(true, true, &rt, 4 << 20));
+    }
+
+    #[test]
+    fn sparse_alias_tile_pool_maps_unmaps_after_120_frames_and_reclaims_heaps() {
+        let mut pool = SparseAliasTilePool::new(4, 120);
+        // Map a 4-tile (256 KiB) region at frame 10 -> 4 newly mapped tiles, 1 resident heap.
+        assert_eq!(pool.map_region(0x1000_0000, 4, 10), 4);
+        assert_eq!(pool.live_tiles(), 4);
+        assert_eq!(pool.resident_heaps(), 1);
+        // Touching again at frame 50 -> 0 new mappings.
+        assert_eq!(pool.map_region(0x1000_0000, 4, 50), 0);
+        // Sweep at frame 170 (120 frames elapsed, not > 120) -> still mapped.
+        assert_eq!(pool.sweep_idle(170, 100, 99, 2), 0);
+        assert_eq!(pool.live_tiles(), 4);
+        // Sweep at frame 171 (> 120 frames idle) -> schedules 4 NULL unmaps at fence 101.
+        assert_eq!(pool.sweep_idle(171, 101, 100, 2), 4);
+        assert_eq!(pool.live_tiles(), 4); // still live until GPU fence 101 finishes!
+        assert_eq!(pool.resident_heaps(), 1);
+        // Once finished_fence reaches 101 -> tiles unmapped & empty physical heap immediately released!
+        assert_eq!(pool.sweep_idle(172, 102, 101, 2), 0);
+        assert_eq!(pool.live_tiles(), 0);
+        assert_eq!(pool.resident_heaps(), 0);
+        assert_eq!(pool.unmapped_total, 4);
+        assert_eq!(pool.heaps_reclaimed, 1);
+        assert_eq!(pool.bytes_reclaimed, 256 << 10);
+    }
 }

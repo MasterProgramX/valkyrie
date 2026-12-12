@@ -72,6 +72,29 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Parses `LARP_RE_ASYNC_READBACK` (Slice #11 Exp. 4: allow continuous 2-frame-lagged
+/// GPU->CPU readbacks like water/wind queries to coalesce across contiguous same-queue
+/// submissions until the next fence Signal/Wait/Present/QueryOrWrite/SyncBarrier).
+/// Default ON (`true`); set `0`/`false`/`off`/`no` to flush immediately on any readback.
+pub(crate) fn parse_async_readback(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+pub(crate) fn async_readback_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_readback(std::env::var("LARP_RE_ASYNC_READBACK").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "LARP_RE_ASYNC_READBACK: async GPU->CPU readback coalescing (unblocks LARP_RE_SLICE4)"
+        );
+        on
+    })
+}
+
 /// Synchronization traits of a title submission, inspected from its `HostList`s
 /// before deciding whether it can be buffered or must flush immediately.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -637,5 +660,16 @@ mod tests {
         assert_eq!(r2[0].lists, vec![3]);
         assert_eq!(r2[0].reason, FlushReason::Disabled);
         assert!(!c.has_pending());
+    }
+
+    #[test]
+    fn async_readback_switch_defaults_and_rollback() {
+        assert!(parse_async_readback(None));
+        assert!(parse_async_readback(Some("1")));
+        assert!(parse_async_readback(Some("true")));
+        assert!(!parse_async_readback(Some("0")));
+        assert!(!parse_async_readback(Some("false")));
+        assert!(!parse_async_readback(Some("off")));
+        assert!(!parse_async_readback(Some("no")));
     }
 }
