@@ -2,6 +2,55 @@
 
 All notable changes to **Valkyrie / CNF Build** are documented in this file.
 
+## [RE Vertical Slices #1–#12.1: Zero-Visual-Loss Pipeline, FP32-Clean Shader Layer, Fat LTO + PGO]
+
+### Zero visual loss contract
+- Every optimization in this release is either bit-exact in FP32 or independent of image content, and each one can be switched off by an environment variable without recompiling (README, "Optimizations and Their Rollback Switches"). No fast math, no FP16 promotion, no reduced sample counts, LOD, draw distance, crowd or traffic density.
+
+### Build
+- `[profile.release]` now uses `lto = "fat"`. Release binaries are built for `x86-64-v3` (`-C target-cpu=x86-64-v3`) with profile-guided optimization through the new `scripts/build_pgo.ps1` (`-Phase Generate`, a gameplay run, then `-Phase Use`).
+- The diagnostics binary is built separately (`--features diagnostics --target-dir target-diag`) and deployed as `dist\larp-diag.exe`, so `-Diag` / `-GpuTop` never replace the PGO `larp.exe`.
+- `LARP_DXCACHE_TRIM` (`apps/larp/src/dxcache_trim.rs`): one soft working-set trim (`SetProcessWorkingSetSizeEx`) after `frame_render_phases_create` has made every pipeline. On the reference PC it moved about 7.4 GB to the standby list.
+
+### Shader translator (`crates/larp-shader`)
+- **Slice #1:** `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` on triangle-only DXR ray queries (`emit/rayquery.rs`) and bit-exact removal of redundant `v_mul_legacy_f32` zero-guards (`simplify_exact_legacy_mul_const`). Switches: `LARP_RE_SLICE1`, `LARP_RT_SKIP_PROCEDURAL`, `LARP_SHADER_LEGACY_MUL_EXACT`.
+- **Slice #6:** bit-exact collapse of `v_med3_f32`/saturate chains into `dx.op.unary.f32(Saturate)` or min/max, preserving `NaN`, `±Inf` and `-0.0` (`simplify_exact_med3_saturate`). Switches: `LARP_RE_SLICE6`, `LARP_SHADER_MED3_EXACT`.
+- **Slice #10:** exact Wave32 lane/ballot identities and saturate/bitmask absorption laws (`simplify_slice10_dxil`). Switch: `LARP_RE_SLICE10_DXIL`.
+- **`discard`/`select` folding:** `simplify_discard_dead_selects` now also folds `select(alive, live, dead)` that feeds `discard(xor(alive, true))`, and removes duplicate `discard` calls in one block. Covered by `LARP_SHADER_OPT_EXT=0`.
+- `LARP_RE_SLICE1`, `LARP_RE_SLICE6` and `LARP_RE_SLICE10_DXIL` are registered in `larp_shader::SWITCHES`, so each one is part of the shader cache key.
+
+### FP32-clean replacement shaders (`shaders/replace-clean/`)
+- New layer of 13 shaders compiled by `apps/larp/build.rs` with DXC `-O3 -Gis` (IEEE-strict, no 16-bit types), with no `QuadReadLaneAt` and no deferred `discard`: pixel `456f02b52910aabc`, `b4cd8ffc694ed96e`, `3084ebdc38f9b9ec`, `a1f23b1756077215`, `6539386abadf88c7`, `64ea0f3428db6a24`; compute `f22a76fcb967ee59`, `3592426e3e9142d8`, `b58eb3ca6ee46427`, `6d7fe7745ab9c6d8`, `6871d6e4b3ac9a10`, `926c46bab3b86bd6`, `a10179ab7eda0dc3`.
+- Loaded from `dist\shader-replace-clean\` by default (`LARP_RE_SLICE3`, `LARP_SHADER_REPLACE_CLEAN`), with precedence over `shader-replace-fast\` for the same hash.
+- The foliage G-buffer pair (`d9fcb8a4425fc59b`, `43fc2af1f70920f1`) stays excluded: every replacement written for it discarded different pixels than the depth pre-pass (grass rendered as opaque green cards with z-fighting). The test in `shader_replace.rs` now audits every shader in the folder and asserts that the pair is absent.
+
+### GPU layer (`crates/larp-gpu`)
+- **Slice #4** (`coalesce.rs`; `LARP_RE_SLICE4`, `LARP_SUBMIT_COALESCE`): joins consecutive command lists of the same queue into one `ExecuteCommandLists`, with a mandatory flush on every fence signal or wait, present, queue change, readback, GPU query or write, and sync barrier.
+- **Slice #8:** two `fed graphics heap` uploads separated by up to `LARP_HEAPFEED_GAP_BYTES` (default 64) are joined into one copy.
+- **Slice #11:** continuous GPU→CPU readbacks no longer force a queue flush (`LARP_RE_ASYNC_READBACK`); unchanged `fed graphics heap` ranges up to 4 KiB are skipped by a 128-bit content hash and invalidated on frame-heap flips and overlapping writes (`LARP_RE_HEAPFEED_DEDUP`).
+- **Slice #12 / #12.1:**
+  - `LARP_UMA_STRIDE_SLABS`: small buffer copies share 512 KiB slabs.
+  - `LARP_UMA_LRU_DEMOTE`: dedicated copies of 64 KiB or more that no list has bound for `LARP_UMA_LRU_FRAMES` (600) frames are released, at most `LARP_UMA_LRU_BUDGET_PER_FRAME` (8) or 2 MiB per frame, and made again on demand.
+  - `LARP_UMA_SPARSE_ALIAS`: large transient alias-pool buffers are kept out of the static alias heap.
+  - `LARP_UMA_GPU_UPLOAD`: the fed heap is written directly to VRAM when `D3D12_OPTIONS16::GPUUploadHeapSupported` is true.
+  - `LARP_UMA_FEED_RING_TRIM`: the staging ring is trimmed to 3 frames in flight.
+- `LARP_BUFOBJ_SUBALLOC` and `LARP_DESC_ADDR_CACHE` remain available as opt-in experiments (default off).
+- Fixed a device hang (`0x887A0006`) in the slab allocator: a freed slot is not reused before a later submission has finished, an empty slab is released only when nothing references its resource, and every SRV slab slot is aligned to `lcm(256, 48)`.
+
+### HLE (`crates/larp-hle`, `crates/larp-formats`)
+- **Pilar 4 audio** (`LARP_RE_AUDIO_OPT`): Opus packets are decoded on a dedicated thread (MMCSS `Pro Audio`, above-normal priority, FTZ/DAZ) with a reusable PCM buffer and FIFO results; the XMA frame reader extracts 64 bits at a time and decodes VLC codes through a 9-bit prefix table.
+- **Pilar 4 storage** (`LARP_RE_DSTORAGE_OPT`): at most 6 DirectStorage workers at below-normal priority; `LARP_DSTORAGE_WORKERS=N` overrides the count.
+- **Slice #11** (`LARP_RE_JOB_BALANCE`): the title's recording threads (identified from its console-processor masks) and the layer's frame threads run at above-normal priority.
+
+### Tests
+- 123 unit tests in five suites: `larp-formats` (4), `larp-shader` (28), `larp-hle` (7), `larp-gpu` with `diagnostics` (76) and `larp` (8).
+
+### Launcher and documentation
+- `LAUNCH-VALKYRIE.bat`: new `CONSOLE` variable (`series_s` / `series_x`) with each console's own resolution, zero-loss defaults (`ultra`, `RtQuality full`), separate `UPSCALE`, `FG`, `RT_QUALITY` and `EXTRA_ARGS` variables, and a clear error when `dist\larp.exe` has not been built.
+- `README.md` rewritten around the zero-visual-loss contract, the Series S and Series X profiles, the rollback switches, diagnostics and the PGO build.
+- `scripts/build_pgo.ps1`: the profile folder and the destination now default to `%TEMP%\larp-pgo` and the repository's `dist\larp.exe` instead of absolute maintainer paths.
+- New `docs/re_native/rage9_arch_re.md`.
+
 ## [Streamline DLSS-G + NVIDIA Reflex (`slfg.rs`) & Texture Stability Polish]
 
 ### NVIDIA Streamline + Reflex Integration (Dynamic Load & Clean NGX Fallback)
